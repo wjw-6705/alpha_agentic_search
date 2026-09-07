@@ -249,6 +249,22 @@ DEDUP_LAYERS: frozenset[str] = _parse_dedup_layers()
 # 默认策略：并联 L2 + L3 + L5，若 top1 分数不够高再走 L4
 ROUTER_STRATEGY: str = os.getenv("RAG_ROUTER_STRATEGY", "hybrid")
 
+# ============== 动态层调度 ==============
+#
+# 原实现对所有非时效 query 一律扇出 [L2, L3, L5]（固定扇出）。
+# 代价不在墙钟（三层并行取 max），而在于**噪声挤占证据预算**：
+# 各层召回都要挤进 FUSION_TOP_K=6 的位置，帮不上忙的层塞进来 5 条
+# 无关结果，就会挤掉正确答案。
+#
+# 开启后按 query 形态做**保守减法**（见 rag/router._prune_layers）：
+# 只在有明确词面信号时裁剪，且保证结果非空 ——
+# 所以最坏情况不劣于固定扇出。
+#
+# 关掉：export RAG_DYNAMIC_ROUTE=false
+ENABLE_DYNAMIC_ROUTE: bool = os.getenv(
+    "RAG_DYNAMIC_ROUTE", "true"
+).lower() not in ("false", "0", "no", "off")
+
 # ============== 分层检索的延迟预算（deadline） ==============
 #
 # ⚡ 为什么需要它：**慢层不能拖垮整条链路**
