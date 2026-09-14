@@ -304,6 +304,15 @@ def extract_domain(url: str) -> str:
         return ""
 
 
+# 单段证据的**最低**字符配额。
+#
+# 公平配额把总预算按段数均分，段数多时每段分到的会很小；小到一定程度
+# 这段就只剩标题和半句话，等于没进证据。设一个下限：宁可少收几段，
+# 也不要收一堆"每段都残缺"的片段 —— 后者对模型是纯噪声。
+# 300 字约等于一个自然段，是"仍能表达一个完整事实"的经验下界。
+MIN_DOC_BUDGET: int = 300
+
+
 # 层名 → 人类可读的来源类型（前端来源面板 & prompt 里都用得到）
 LAYER_LABEL: dict[str, str] = {
     "L1_qa": "缓存问答",
@@ -341,8 +350,12 @@ def build_evidence_block(
         （比如"知识图谱"比"实时网页"更结构化），也让 conf 低的资料
         自然被模型降权。
       * **risk 属性**：清洗时命中风险的段落会被标记，模型能据此更谨慎。
-      * **预算控制**：`max_doc_len` 限制单段（防一段吃掉全部预算），
-        `max_total_len` 限制总量；超限就停止追加而不是硬截断中间。
+      * **预算控制**：采用**按段公平配额**而非先到先得 ——
+        总预算 `max_total_len` 按段数均分（上限 `max_doc_len`、
+        下限 `MIN_DOC_BUDGET`），使每段都能进入证据块。
+        原因：正文抽取会同时推高"段数"和"单段长度"，先到先得会
+        **按顺序**丢弃后面的段落，而答案未必落在前几段。
+        详见函数体内的说明。
 
     Args:
         passages:      Passage 序列（需有 text/title/url/layer/score/metadata）。
@@ -371,13 +384,41 @@ def build_evidence_block(
     total = 0
     next_id = 1
 
+    # ── 按段公平配额（而非先到先得）──────────────────────────────
+    #
+    # 原来的写法是：每段都按 max_doc_len 截，塞满 max_total_len 就 break。
+    # 这是**先到先得**：前几段各吃掉 max_doc_len，后面的段落连一个字
+    # 都拿不到，直接被 break 丢弃。
+    #
+    # 只要"段数 × max_doc_len > max_total_len"，丢弃就必然发生，而丢的
+    # 永远是排在后面的段落。检索打分并不保证答案在第一段 —— 于是会出现
+    # 「答案明明检索到了，却没进 prompt」这种最冤枉的失败。
+    #
+    # 改成按段均分：先数出有效段数 n，把总预算平摊给每一段，
+    # 再夹在 [MIN_DOC_BUDGET, max_doc_len] 之间。
+    #   · n == 1 时配额就是 max_doc_len，行为与原来完全一致；
+    #   · n 较大时每段都缩短，但**每段都能进来**。
+    #
+    # 留 0.9 的余量给 <doc> 标签本身（属性里有 title/url，几十到几百字），
+    # 否则按 1.0 均分会因标签开销而在最后一两段再次触发 break。
+    #
+    # ⚠️ 证据总预算一字未增：这只改变"预算怎么分"，不改变"预算是多少"。
+    # 因此没有额外的 token 成本，也不增加延迟。
+    n = sum(1 for p in passages if (getattr(p, "text", "") or "").strip())
+    doc_budget = max_doc_len
+    if n > 1:
+        fair = int(max_total_len * 0.9 / n)
+        if fair < MIN_DOC_BUDGET:
+            fair = MIN_DOC_BUDGET
+        doc_budget = min(max_doc_len, fair)
+
     for p in passages:
         raw_text = getattr(p, "text", "") or ""
         if not raw_text.strip():
             continue
 
         # ---- 第 1 层：清洗 ----
-        text, risks = sanitize_evidence_text(raw_text, max_len=max_doc_len)
+        text, risks = sanitize_evidence_text(raw_text, max_len=doc_budget)
         if not text.strip():
             continue
 

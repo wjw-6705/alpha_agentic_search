@@ -47,6 +47,7 @@ The demo of benbot (AAS) in local Macbook.
 - [8. 扩展点](#8-扩展点)
 - [9. 测试](#9-测试)
 - [10. 路线图](#10-路线图)
+- [附：从 loop_agent 分支回植的修复](#附从-loop_agent-分支回植的修复)
 - [11. License](#11-license)
 
 ---
@@ -559,6 +560,52 @@ L4 的 snippet 并不是干净正文。实测 Tavily 结果中位数 1339 字，
 > 在那里洗等于缓存里存的是洗过的文本 —— 规则一改老缓存不会重洗，新旧策略混在一起，
 > 而且再也拿不到原文做对照。这是"**尽量晚地做有损变换**"的一般原则。
 
+> **清洗规则是否"过激"，必须看 `over_aggressive` 而不是 `fell_back`。**
+> `fell_back` 的定义只是「清洗后文本没变」，它有**两种**成因，而只有第一种是缺陷：
+>
+> ```
+> ① 规则删过头 → 触发 MIN_KEEP_RATIO 保护回退   ← 真·规则过激
+> ② 逐行判定一行都没删（文本本来就干净）        ← 正常行为
+> ```
+>
+> 真实缓存 2229 条长 snippet 实测：`fell_back` 491 条（22.0%），但其中
+> `over_aggressive` 只有 20 条（0.9%）—— 差额的 471 条是「标题 + 正文」结构的
+> 正常网页，清洗器对它们原样返回**正是正确行为**。
+> 用 `fell_back` 做断言等于把「没有噪声可删」当成缺陷，会逼着人去改一套本来没坏的规则。
+
+### 5.7 证据预算的公平配额（`src/pipeline/evidence.py`）
+
+证据装配的预算有两个参数：`max_doc_len`（单段上限）与 `max_total_len`（总量）。
+原实现是**先到先得** —— 每段都按 `max_doc_len` 截断，塞满总预算就 `break`：
+
+```
+6 段 × 800 字，总预算 3000
+先到先得 → 只有 SEG0 / SEG1 / SEG2 进入证据，后 3 段整段丢弃
+```
+
+只要「段数 × `max_doc_len` > `max_total_len`」，丢弃就必然发生，而且丢的
+**永远是排在后面的段落**。但检索打分并不保证答案落在第一段 —— 于是会出现
+一类最冤枉的失败：**答案明明检索到了，却没能进 prompt**。检索层做对了，
+证据装配层把它扔了。这类失败在日志里几乎看不出来，因为检索指标是正常的。
+
+改为**按段公平配额**：先数出有效段数 `n`，把总预算均分给每一段，再夹在
+`[MIN_DOC_BUDGET, max_doc_len]` 之间。
+
+```
+公平配额 → SEG0~SEG4 五段都拿到一份配额（每段更短，但都在场）
+```
+
+三条设计约束：
+
+| 约束 | 原因 |
+|---|---|
+| `n == 1` 时配额恒等于 `max_doc_len` | 单段场景**零行为变化**，否则单段证据被无谓截短，属纯损失 |
+| 配额下限 `MIN_DOC_BUDGET`（300 字） | 段数极多时均分会把每段压到只剩标题和半句话，那样的证据对模型是纯噪声 —— 宁可少收几段，也不要收一堆残缺片段 |
+| 均分时留 0.9 余量 | `<doc>` 标签自身（title/url 属性）要占几十到几百字，按 1.0 均分会因标签开销在最后一两段再次触发 `break` |
+
+> ⚠️ **证据总预算一字未增** —— 这只改变"预算怎么分"，不改变"预算是多少"。
+> 因此没有额外 token 成本，也不增加任何延迟。
+
 ---
 
 ## 6. 目录结构
@@ -625,12 +672,13 @@ alpha_agentic_search/
 │       ├── wiki_rag/              vendored 检索内核（WikiRetriever / KGRetriever）
 │       └── scripts/               离线构建流水线（01–15：wiki 索引 + Wikidata KG + 存量库补丁）
 │
-├── tests/                ── 全部测试集中于此（412 项）──
+├── tests/                ── 全部测试集中于此（476 项）──
 │   ├── conftest.py           pytest 夹具：把缓存目录重定向到 tmp，杜绝测试污染生产数据
 │   ├── test_p0.py            可靠性 / 安全 / 归因 / 延迟 / 配额融合回归
 │   ├── test_p2.py            去重+MMR / 追问推荐 / snippet 清洗回归
 │   ├── test_qa_cache.py      L1 缓存回归
-│   └── test_tools.py         工具层回归（契约 / arxiv / weather / 时区）
+│   ├── test_tools.py         工具层回归（契约 / arxiv / weather / 时区）
+│   └── test_kg_linker.py     L5 实体消歧与链接回归
 │
 ├── scripts/              ── 运维与外部调用脚本 ──
 │   ├── search.py             供外部 Skill 调用的命令行检索入口（输出 JSON）
@@ -729,14 +777,15 @@ export USER_CITY="北京"                  # 显式指定城市，跳过 IP 定�
 全部测试**不依赖外网、不依赖 GB 级离线索引、不调真实 LLM**（外部边界均被 mock），可在 CI 里稳定运行。
 
 ```bash
-# 全量回归（412 项）—— pyproject.toml 里已配好 testpaths，直接跑即可
+# 全量回归（476 项）—— pyproject.toml 里已配好 testpaths，直接跑即可
 python -m pytest
 
 # 分文件
-python -m pytest tests/test_p0.py        # 可靠性/安全/归因/延迟/配额   174 项
-python -m pytest tests/test_p2.py        # 去重+MMR/追问/snippet 清洗   139 项
+python -m pytest tests/test_p0.py        # 可靠性/安全/归因/延迟/配额   179 项
+python -m pytest tests/test_p2.py        # 去重+MMR/追问/snippet 清洗   173 项
 python -m pytest tests/test_qa_cache.py  # L1 缓存（精确/模糊/多级/异步） 24 项
 python -m pytest tests/test_tools.py     # 工具层（契约/arxiv/weather/时区） 39 项
+python -m pytest tests/test_kg_linker.py # L5 实体消歧与链接             34 项
 
 # 按主题跑（排查时更快）
 python -m pytest tests/test_p0.py -k "SlotGate or FocusSlot"    # L1 误命中
@@ -746,13 +795,14 @@ python -m pytest tests/test_p0.py -k "PartialRefusal"           # 部分拒答
 python -m pytest tests/test_p0.py -k "TimeoutSoftAbandon"       # 超时软放弃
 python -m pytest tests/test_p0.py -k "LatencyObservability"     # 延迟与耗时归属
 python -m pytest tests/test_p0.py -k "EntityQuotaFusion"        # 并列实体配额融合
+python -m pytest tests/test_p0.py -k "fair or min_doc"          # 证据预算公平配额
 python -m pytest tests/test_p2.py -k "NearDup or MMR"           # 近重去重 / 多样性
 python -m pytest tests/test_p2.py -k "StreamFilter"             # 流式分隔符抑制
 ```
 
 > 测试**不依赖启动 cwd**：`pyproject.toml` 里声明了 `pythonpath = ["."]`，
 > 且少数"读源码做静态断言"的用例改用以 `__file__` 为锚点的路径。
-> 实测 `cd /tmp && python -m pytest <repo>/tests` 与在仓库根跑结果一致（均 466 passed）。
+> 实测 `cd /tmp && python -m pytest <repo>/tests` 与在仓库根跑结果一致（均 476 passed）。
 
 > `tests/conftest.py` 的 `autouse` 夹具会把 `QA_CACHE_DIR` 重定向到每个测试独有的 tmp 目录。
 > 这道隔离很重要：在它加入之前，测试里的假编码器（3/4/8 维）会把脏向量写进
@@ -775,6 +825,45 @@ python -m pytest tests/test_p2.py -k "StreamFilter"             # 流式分隔�
 - [ ] **L3 老化**：给历史归档加 TTL 或 LFU，防止越攒越乱
 - [ ] **Citation Binder**：span 级蕴含校验（当前已做编号有效性校验）
 - [ ] **澄清提问上线**：`src/pipeline/followup.should_clarify()` 已实现（基于证据分裂度而非歧义词表），默认关闭，待日志观测精度后开启
+
+---
+
+## 附：从 loop_agent 分支回植的修复
+
+`loop_agent` 是一个多跳 loop agent 的实验分支。它领先 main 四十余个 commit，
+但其中绝大多数是为多跳编排服务的（`agent_loop` / `knowledge` / `verifier`），
+对 main 这套**单轮**框架没有意义。
+
+把这两类改动混为一谈是有害的：如果把共享检索层的缺陷修复算成 loop 的功劳，
+就会得出「多跳有效」的错误结论，并在一个错误前提上继续加复杂度。
+因此每次回植都要逐条过**三条判据**（缺一不可）：
+
+| # | 判据 | 为什么必须 |
+|---|---|---|
+| ① | 缺陷位于**共享**代码路径，而非 loop 编排层 | 只有共享路径上的改动才会作用于单轮框架 |
+| ② | 在**不带 loop** 的单轮场景下确有改善 | 落在共享层不代表有效，要有可复现的证据 |
+| ③ | 延迟**不显著**上升 | 否则是拿延迟换准确率，属于取舍而非纯修复 |
+
+### 已回植
+
+| 修复 | 位置 | 判据 ② 的证据 | 判据 ③ |
+|---|---|---|---|
+| **证据预算公平配额** | `src/pipeline/evidence.py` | 构造场景可判定：6 段 × 800 字 / 总预算 3000，覆盖 3/6 → 5/6 | 纯算术，总预算一字未增，零延迟 |
+| **清洗兜底测试用错指标** | `src/rag/textclean.py`<br>`tests/test_p2.py` | 该用例在 main 上**长期失败**（1791/8420）；根因是断言用了 `fell_back` 而非 `over_aggressive` | 仅新增一个观测字段，不进主链路 |
+
+两项都配了回归测试，且都做过**变异验证** —— 把实现改回旧行为，新测试确实失败，
+以此证明测试不是"恒真"的摆设。
+
+### 已评估但**未**回植
+
+记录被否决的候选与否决理由，和记录被采纳的同样重要 —— 否则下次还会有人重新提一遍：
+
+| 候选 | 否决判据 | 说明 |
+|---|---|---|
+| **接入阿里云 IQS 搜索** | ② | 依赖付费 API key，未配置时该 provider 直接返回 `[]`。对没有 key 的 main 用户是**零效果**，无法证明判据② |
+| **L4 抓取整页正文 + 窗口裁剪** | ③ | main 没有 `L4_FETCH_PAGE` 这条路径。实测同一批 25 题，带整页抓取的检索层 0.52s/题 → 3.96s/题，**约 8 倍延迟**，属于取舍而非纯修复 |
+| **`_query_keywords` 中英文分别定最小词长** | ① | 机制本身是对的（main 的统一 `len>=3` 规则会把「蒂姆」「库克」「中国」这类最有定位能力的中文实词全滤掉），但它在 main 上**没有任何调用点** —— 唯一的调用方是上一行那个未回植的整页抓取分支。回植进来只是死代码 |
+| **`low_evidence` 提示词改写** | ② | 与「提高弃答倾向」同源。在 GAIA 116 题 × 4 轮的实测中，这类改动把 baseline 本已答对的题改成「无法确定」，净效应为负，不满足判据② |
 
 ---
 

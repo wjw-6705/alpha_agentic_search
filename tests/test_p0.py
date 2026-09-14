@@ -452,6 +452,90 @@ class TestEvidenceIsolation:
         assert srcs[1]["risks"], "注入来源未标风险"
         assert 'risk=' in block
 
+    def test_evidence_budget_is_fair_not_first_come(self):
+        """证据预算必须**按段公平配额**，而不是先到先得。
+
+        ════════════════════════════════════════════════════════════════
+        修的是什么
+        ════════════════════════════════════════════════════════════════
+        原实现给每段都按 `max_doc_len` 截断，塞满 `max_total_len` 就 break。
+        这是**先到先得**：前几段各吃掉一个 max_doc_len，排在后面的段落
+        连一个字都拿不到，直接被丢弃。
+
+        只要「段数 × max_doc_len > max_total_len」，丢弃就必然发生，
+        而且丢的永远是靠后的段落。但检索打分并不保证答案落在第一段 ——
+        于是会出现「答案明明检索到了，却没进 prompt」这种最冤枉的失败：
+        检索层做对了，证据装配层把它扔了。
+
+        改成按段均分后，每段都能分到一份配额（下限 MIN_DOC_BUDGET），
+        虽然每段更短，但**都在场**。
+
+        ⚠️ 证据总预算一字未增 —— 这只改变"预算怎么分"，不改变"预算是多少"。
+        因此没有额外 token 成本，也不增加延迟。
+        """
+        from src.pipeline.evidence import build_evidence_block
+
+        class _P:
+            def __init__(self, t):
+                self.text, self.title, self.url = t, "t", "https://e.com/x"
+                self.layer, self.score, self.metadata = "L4_web", 1.0, {}
+
+        # 6 段 × 800 字，总预算 3000：必然装不下全部，关键是**丢谁**
+        ps = [_P(f"SEG{i}:" + "字" * 800) for i in range(6)]
+        block, _ = build_evidence_block(ps, max_doc_len=2500,
+                                        max_total_len=3000)
+        present = [i for i in range(6) if f"SEG{i}" in block]
+
+        # 先到先得只能装下 3 段；公平配额下至少 5 段有一席之地
+        assert len(present) >= 5, (
+            f"只有 {len(present)} 段进入证据（{present}），"
+            f"说明仍是先到先得——靠后的段落被整段丢弃"
+        )
+
+    def test_fair_budget_keeps_single_passage_behavior(self):
+        """回归防护：只有一段时，行为必须与改动前完全一致。
+
+        公平配额只在 n > 1 时生效。这条用例守住"单段场景零行为变化"，
+        防止有人后续把均分逻辑无条件套到所有情况上 —— 那会让单段证据
+        被无谓地截短，属于纯损失。
+        """
+        from src.pipeline.evidence import build_evidence_block
+
+        class _P:
+            def __init__(self, t):
+                self.text, self.title, self.url = t, "t", "https://e.com/x"
+                self.layer, self.score, self.metadata = "L4_web", 1.0, {}
+
+        block, _ = build_evidence_block([_P("A" * 5000)], max_doc_len=2500,
+                                        max_total_len=8000)
+        # 正文应被截到 max_doc_len（2500）而非更短的均分配额
+        assert 2500 <= len(block) <= 2500 + 300, (
+            f"单段证据长度 {len(block)} 异常——均分逻辑误伤了单段场景"
+        )
+
+    def test_fair_budget_respects_min_doc_budget(self):
+        """段数极多时，单段配额不得跌破 MIN_DOC_BUDGET。
+
+        均分在段数很大时会把每段压到只剩标题和半句话，那样的证据对模型
+        是纯噪声 —— 宁可少收几段，也不要收一堆"每段都残缺"的片段。
+        """
+        from src.pipeline.evidence import build_evidence_block, MIN_DOC_BUDGET
+
+        class _P:
+            def __init__(self, t):
+                self.text, self.title, self.url = t, "t", "https://e.com/x"
+                self.layer, self.score, self.metadata = "L4_web", 1.0, {}
+
+        ps = [_P(f"S{i}:" + "字" * 900) for i in range(50)]
+        block, srcs = build_evidence_block(ps, max_doc_len=2500,
+                                           max_total_len=3000)
+        # 取第一段正文长度作为实际配额的观测值
+        first = block.split("</doc>")[0]
+        assert len(first) >= MIN_DOC_BUDGET, (
+            f"单段配额被压到 {len(first)} < MIN_DOC_BUDGET({MIN_DOC_BUDGET})，"
+            f"证据碎片化"
+        )
+
     def test_user_message_wraps_question(self):
         """提问必须包在 <question> 里，与证据区形成清晰边界。"""
         from src.pipeline.evidence import build_user_message
