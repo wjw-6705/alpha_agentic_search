@@ -270,11 +270,33 @@ class LayeredRetriever:
         # 这里问的是"检索回来的东西够不够"，而检索用的就是改写后的 query，
         # 口径必须一致。这与上面"层激活用原始 query"不矛盾 ——
         # 层激活判的是**用户意图**（时效性），覆盖率判的是**检索结果**。
+        #
+        # ⚠️⚠️ 必须排除 L3（自己的历史归档），否则判据会被循环论证架空。
+        # L3 存的是系统自己上一轮的问答，其 title 就是 query 原文，
+        # 于是它对 query 的实词覆盖率**恒为 1.0**。而 term_coverage 取
+        # 单篇最大值，一条 L3 就能把整体拉满。实测：
+        #     「冰岛2017年的渔业出口总额是多少克朗」
+        #         L2_wiki 0.500  L5_kg 0.167  L3_history 1.000 → 全局 1.000
+        #         排除 L3 后 0.500（< 0.6，本应联网）
+        #     「葡萄牙里斯本大学的创建年份是哪一年」
+        #         L2 0.500  L5 0.500  L3 1.000 → 全局 1.000
+        #         排除 L3 后 0.500
+        # 后果：一题只要被归档过一次，cov 此后恒为 1.0、insufficient 恒为
+        # False，**L4 联网兜底对该题永久失效** —— 哪怕当初存进去的答案是
+        # 错的。这正是"越用越错"的固化路径。
+        # 用自己的过去输出来证明"证据已经够了，不必再查"，是循环论证。
+        judge_passages = [
+            p
+            for layer, plist in offline_layers.items()
+            if "l3" not in str(layer).lower()
+            for p in plist
+        ]
         insufficient, coverage, missing_terms = (
-            rag_answerability.is_evidence_insufficient(query, offline_passages)
-            if (offline_passages := [p for v in offline_layers.values() for p in v])
+            rag_answerability.is_evidence_insufficient(query, judge_passages)
+            if judge_passages
             else (True, 0.0, set())
         )
+
 
         low_conf = should_fallback_to_web(offline_conf)
         # force_web 放在最前面参与 or：用户的显式指令优先于任何启发式。

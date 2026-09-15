@@ -1858,6 +1858,23 @@ class TestAnswerability:
             f"不相关的文档正在互相凑出高覆盖率"
         )
 
+    def test_retriever_source_excludes_l3_from_judgement(self):
+        """结构性检查：retriever 里喂给可答性判据的证据必须过滤掉 L3。
+
+        上一条测试验证的是逻辑本身；这条锁住 retriever.py 的实现，
+        防止有人改回 `offline_layers.values()` 全量喂入。
+        """
+        import pathlib
+        src = pathlib.Path("src/rag/retriever.py").read_text(encoding="utf-8")
+        assert "judge_passages" in src, (
+            "retriever 未对可答性判定的证据做过滤 —— L3 会让 cov 恒为 1.0"
+        )
+        i = src.index("is_evidence_insufficient(")
+        seg = src[max(0, i - 600):i + 120]
+        assert "l3" in seg.lower(), (
+            "is_evidence_insufficient 的调用附近看不到 L3 过滤逻辑"
+        )
+
     def test_short_query_does_not_force_web(self):
         """实词过少时判据不可靠，必须返回 1.0（= 无异常）而不是 0.0。
 
