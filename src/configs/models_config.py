@@ -133,6 +133,24 @@ STAGES: dict[str, dict[str, Any]] = {
         # 另测过的两个档位（同 20 题全对，但提速有限，故不采用）：
         #     reasoning_effort=minimal  中位 1.91s  推理tok 40
         #     reasoning_effort=low      中位 2.34s  推理tok 31
+        #
+        # 关于换成 TOKENVERSE_MODEL_FLASH：**测过，不换**。
+        # 60 题 BCZ 配对 A/B（两臂都关推理，只换模型）：
+        #     pro    10/60 = 16.7%   中位 9449ms  p90 13515ms
+        #     flash   8/60 = 13.3%   中位 8898ms  p90 12055ms
+        #     不一致对仅 2 个，且**方向全部不利于 flash**（pro 独对 2、
+        #     flash 独对 0）；McNemar p=0.50 —— 这是"样本量不足以检验"，
+        #     不是"已证明等价"。
+        # 收益也小：中位只快 838ms（9.4%），远低于纯 LLM 探针上的 17~25%
+        # （管线里 answer 只占一部分，模型提速被摊薄了）。
+        # 差异的性质比数字更清楚 —— 看 pro 独对的两题（证据都不足，
+        # cov 0.30/0.35）：
+        #     BCZ-085 pro 用参数知识补出"伍佰=吴俊霖"，flash 直接弃答
+        #     BCZ-148 pro 答对"稻城亚丁"，flash 答错到日本
+        # 即 pro 的优势在**证据不足时的参数知识兜底**，而这恰是本数据集
+        # 最常见的情形（cov 中位仅 ~0.2）。弃答率 pro 55% > flash 47%，
+        # 也印证 flash 更敢答、但敢答的那部分答错了。
+        # 结论：省 0.8s 换"证据不足时更容易答错"，不划算。
         "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
     },
 }
