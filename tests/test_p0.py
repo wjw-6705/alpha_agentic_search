@@ -2942,6 +2942,49 @@ class TestLocationSingleFlight:
         assert cp._loc_inflight is None
 
 
+class TestSummaryThinkingDisabled:
+    """summary 阶段必须关掉思维链 —— 它是 answer 延迟的绝大部分来源。
+
+    实测背景：deepseek-v4-pro 是推理模型，**推理 token 占输出 89~91%**
+    （76tok 里 69 是推理），而用户可见答案只有 7~15tok。这段思维链全部
+    落在 TTFT 里，而 TTFT 占 answer 耗时的 86~93%。
+
+    20 题 × 2 次 = 40 次调用的 A/B（含多跳/算术/冲突辨析/拒答）：
+        基线              正确 40/40  中位 3.11s  p90 9.90s  推理tok 70
+        thinking=disabled 正确 40/40  中位 1.68s  p90 3.34s  推理tok  0
+    真实链路端到端：answer 21363ms → 3171ms。
+
+    这个测试防两件事：
+      ① 配置被误删 / 被"清理注释"顺手带走；
+      ② `extra_body` 被 `_openai_safe_extra` 的黑名单误杀 —— 后者是
+         真实风险，因为该函数存在的目的就是剔除 extra 里的非法字段，
+         很容易在扩充黑名单时把 extra_body 一起干掉，而症状（答案变慢）
+         不会报错、只会静默退化。
+    """
+
+    def test_summary_stage_disables_thinking(self):
+        from src.configs.models_config import STAGES
+        extra = STAGES["summary"].get("extra") or {}
+        eb = extra.get("extra_body") or {}
+        assert eb.get("thinking", {}).get("type") == "disabled", (
+            "summary 的 extra 里必须带 extra_body.thinking.type=disabled。"
+            f"当前 extra={extra!r}。删掉它会让 answer 慢 5~7 倍"
+            "（实测 3171ms → 21363ms），且不会有任何报错。"
+        )
+
+    def test_thinking_flag_survives_openai_safe_extra(self):
+        """黑名单不能把 extra_body 剔掉，否则配置形同虚设。"""
+        from src.core.llm_client import _openai_safe_extra
+        from src.configs.models_config import STAGES
+        out = _openai_safe_extra(dict(STAGES["summary"].get("extra") or {}))
+        assert out.get("extra_body", {}).get("thinking", {}).get("type") == \
+            "disabled", (
+            "_openai_safe_extra 把 extra_body 剔掉了 —— 关思维链的配置会"
+            "静默失效（不报错，只是变慢）。请确认 extra_body 未被列入 "
+            "_OLLAMA_ONLY_KEYS。"
+        )
+
+
 class TestCliStdoutIsPureJson:
     """`scripts/search.py` 的 stdout 是对外 JSON 契约，不得被进度信息污染。
 

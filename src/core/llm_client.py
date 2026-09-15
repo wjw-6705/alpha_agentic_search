@@ -409,8 +409,18 @@ def warmup_stage(stage: str, verbose: bool = True) -> float | None:
     t0 = time.perf_counter()
     try:
         cfg = get_stage_config(stage)
-        # 远端 openai 兼容服务无"客户端可控的模型加载"，预热没有意义，
-        # 且 `options` 是 ollama 私有字段，传过去会 400。直接跳过。
+        # 远端 openai 兼容服务直接跳过：没有"客户端可控的模型加载"可预热，
+        # 且 `options` 是 ollama 私有字段，传过去会 400。
+        #
+        # ⚠️ 这里的"无意义"仅限于**模型加载**。远端仍有一部分首调开销
+        # 是客户端承担的（连接建立），实测拆分如下：
+        #     DNS 首次 1141ms，之后 ~0ms   ← 但是 **OS 级缓存、跳进程共享**
+        #                                    （新进程首次仅 15~30ms）
+        #     TCP  ~20ms   TLS 56~153ms
+        #     新建 client 后首请求比后续慢 ~325ms（连接池 keep-alive）
+        # 即“预热远端”能稳定省下的只有 ~0.3s，而且要消耗一次真实
+        # token 与配额。相比本地 ollama 的 8.5s 冷启动，性价比差两个数量级，
+        # 所以依旧不做 —— 但结论的理由是“收益太小”，不是“完全无效”。
         if cfg.get("provider") != "ollama":
             if verbose:
                 print(f"[llm warmup]   {stage:<10s}: 跳过（远端 provider="
@@ -437,7 +447,8 @@ def warmup_all(verbose: bool = True) -> dict[str, float | None]:
 
     只预热本地 stage（见 `models_config.local_stages()`）：
       * 远端 openai 兼容服务（DeepSeek 等）没有"客户端可控的模型加载"，
-        预热只会白花一次 token 和 API 配额；
+        预热能省的只有连接建立那 ~0.3s（实测见 `warmup_stage`），
+        却要白花一次 token 和 API 配额 —— 不值；
       * 而本地 ollama 的加载成本是实打实的 5~23s，必须提前付掉。
 
     ══════════════════════════════════════════════════════════

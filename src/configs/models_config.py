@@ -112,9 +112,28 @@ STAGES: dict[str, dict[str, Any]] = {
         "base_url": TOKENVERSE_BASE_URL,
         "api_key_env": TOKENVERSE_API_KEY_ENV,
         "temperature": 0.7,
-        # 故意留空：`think` 是 ollama/qwen3 专属参数，配置层不该带上
-        # 与当前 provider 无关的字段（llm_client 侧另有兜底剔除）。
-        "extra": {},
+        # 关掉思维链。与 router/rewriter 的 {"think": False} 是同一个意图，
+        # 只是远端网关用 `extra_body.thinking` 表达（`think` 是 ollama 私有
+        # 字段，会被 llm_client 的黑名单剔除，对远端无效）。
+        #
+        # 为什么该关：deepseek-v4-pro 是推理模型，**推理 token 占输出的
+        # 89~91%**（实测 76tok 里 69 是推理），而用户可见答案只有 7~15tok。
+        # summary 干的是"从证据里摘出答案"，不是解数学题，这段思维链几乎
+        # 是纯开销 —— 它全部落在 TTFT 里，而 TTFT 占 answer 的 86~93%。
+        #
+        # 标定数据（40 次调用 × 2 组，20 题含多跳/算术/冲突辨析/拒答）：
+        #     基线              正确 40/40  中位 3.11s  p90 9.90s  推理tok 70
+        #     thinking=disabled 正确 40/40  中位 1.68s  p90 3.34s  推理tok  0
+        # 中位快 1.85 倍、p90 快 2.96 倍，**正确率零损失**。
+        #
+        # 为什么关掉推理却不掉分：模型把推导写进了可见答案
+        # （"1911 − 1867 = 44"、"360 ÷ 90 = 4"）。思维链没有消失，只是从
+        # 隐藏 token 变成用户能看到的步骤 —— 对 RAG 场景反而更可核查。
+        #
+        # 另测过的两个档位（同 20 题全对，但提速有限，故不采用）：
+        #     reasoning_effort=minimal  中位 1.91s  推理tok 40
+        #     reasoning_effort=low      中位 2.34s  推理tok 31
+        "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
     },
 }
 
