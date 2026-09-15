@@ -564,13 +564,19 @@ class AgenticSearchAgent:
         tool_failed = False                # 工具失败并降级
 
         # 1) 工具路由（stage="router"）
+        # ⚠️ 必须显式计时，不能用 _emit 的「距上一事件」默认值。
+        # route_and_call 里包含两件事：LLM 判定 + 工具真正执行。二者都要
+        # 算进 router 自己的账，但**前面**的 L1 查询、web_intent 判定不能算。
         tool_decision = None
         if self.enable_tools:
+            _t_router = _time.perf_counter()
             tool_decision = route_and_call(user_input)
+            _router_ms = int((_time.perf_counter() - _t_router) * 1000)
             if verbose:
                 print(f"[1/3] 工具路由 → {tool_decision['tool']}, args: {tool_decision['args']}")
             _emit("router", "工具路由",
-                  f"tool={tool_decision['tool']}, args={tool_decision['args']}")
+                  f"tool={tool_decision['tool']}, args={tool_decision['args']}",
+                  elapsed_ms=_router_ms)
 
         # 工具成功/失败的判定与降级
         # 为什么不能用 `result is not None` 判成功
@@ -656,6 +662,11 @@ class AgenticSearchAgent:
                   f"{tool_decision['tool']} → 已获取结果，跳过通用检索")
         else:
             # 2) 通用检索通路：rewriter → RAG 分层检索（含 L4 web 兜底）
+            # 同样显式计时。若用默认的「距上一事件」差值，rewrite 会把 router
+            # 事件发射后、改写开始前的一切都吃进来（工具结果收尾、
+            # memory.summarize_recent、首次 BGE-M3 加载……）。实测曾因此
+            # 显示 rewrite=56s，而改写本身只要 1.2s。
+            _t_rw = _time.perf_counter()
             history_snippet = memory.summarize_recent(n=3)
             # 用 search_input（已剥掉联网指令）而非原句去改写：
             # 否则"请你触发网页搜索"会被改写器当成提问内容的一部分。
@@ -664,10 +675,12 @@ class AgenticSearchAgent:
                 history=history_snippet,
                 rewrite_type=self.rewrite_type,
             )
+            _rewrite_ms = int((_time.perf_counter() - _t_rw) * 1000)
             if verbose:
                 print(f"[2/3] query 改写 (mode={self.rewrite_type}) → {rewritten}")
             _emit("rewrite", "Query 改写",
-                  f"mode={self.rewrite_type} → {rewritten}")
+                  f"mode={self.rewrite_type} → {rewritten}",
+                  elapsed_ms=_rewrite_ms)
 
             if rewritten and rewritten.upper() != config.NO_SEARCH_SENTINEL:
                 if self.retriever is not None:
@@ -686,11 +699,13 @@ class AgenticSearchAgent:
                     #
                     # 时效性是"用户意图"的属性，不该由改写结果决定 ——
                     # 详见 `LayeredRetriever.retrieve()` 里 route_query 的完整说明。
+                    _t_rag = _time.perf_counter()
                     rag_result = self.retriever.retrieve(
                         rewritten, namespace=namespace,
                         route_query=search_input,
                         force_web=force_web,
                     )
+                    _retrieve_ms = int((_time.perf_counter() - _t_rag) * 1000)
                     confidence = rag_result.confidence
                     # 这行曾经被误注释掉，導致 abstention 信号完全失效
                     # 原先写成：
@@ -737,10 +752,14 @@ class AgenticSearchAgent:
                         detail += "（离线证据不足 → 已补 L4 web）"
                     if low_evidence:
                         detail += " ⚠️ 证据不足"
-                    _emit("retrieve", "分层 RAG 检索", detail)
+                    # 只计 retrieve() 自身；证据封装与格式化不算在内
+                    _emit("retrieve", "分层 RAG 检索", detail,
+                          elapsed_ms=_retrieve_ms)
                 else:
                     # ---- 无 RAG 时的兼容路径：裸 web_search ----
+                    _t_web = _time.perf_counter()
                     results = web_search(rewritten, top_k=self.top_k)
+                    _retrieve_ms = int((_time.perf_counter() - _t_web) * 1000)
                     if self.enable_evidence_guard:
                         # 把 web 结果也包成 <doc>，保持 prompt 结构与归因能力一致
                         evidence_block, src_dicts = self._wrap_web_evidence(results)
@@ -753,7 +772,8 @@ class AgenticSearchAgent:
                     low_evidence = not results
                     if verbose:
                         print(f"      web_search 完成，共 {len(results)} 条结果")
-                    _emit("retrieve", "Web 检索", f"共 {len(results)} 条结果")
+                    _emit("retrieve", "Web 检索", f"共 {len(results)} 条结果",
+                          elapsed_ms=_retrieve_ms)
             else:
                 if verbose:
                     print("      无需检索（NO_SEARCH）")

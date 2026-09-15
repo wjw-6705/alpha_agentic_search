@@ -35,6 +35,7 @@ import json
 import sys
 import os
 import argparse
+import contextlib
 
 # 让 scripts/ 能 import 上层包
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -77,6 +78,18 @@ def main() -> None:
         print(json.dumps({"error": "请传入 query"}, ensure_ascii=False))
         sys.exit(1)
 
+    # 本脚本的 stdout 是**对外 JSON 契约**（外部 Skill 直接 json.loads），
+    # 但底层 searcher / embedder / wiki / qa_cache 都会 print 进度到 stdout，
+    # 实测输出首行是 "[searcher] 尝试 IQS..."，调用方解析必然失败。
+    # 这里把整段处理的 stdout 引到 stderr（进度信息不丢，仍可在终端看到），
+    # 只在最后把 JSON 打到真正的 stdout。
+    _real_stdout = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):
+        out = _run(args, raw_query)
+    print(json.dumps(out, ensure_ascii=False, indent=2), file=_real_stdout)
+
+
+def _run(args: argparse.Namespace, raw_query: str) -> dict:
     # 1) 统一走路由器（混合策略 / 规则 / LLM 三档可选）
     rewritten = query_rewrite_route(
         raw_query,
@@ -98,6 +111,13 @@ def main() -> None:
             top_k=args.top_k,
             rewrite_type=args.rewrite_type,
         )
+        # ⚠️ 预热必须做：直觉上「一次性 CLI 不值得花 30s 预热去省 8s 冷启动」，
+        # 但实测恰好相反 —— 不预热并不会让加载工作消失，只是把它挪进 chat 里，
+        # 而且在那里要和 LLM 抢统一内存，反而更贵：
+        #     不预热      预热 0.0s + chat 79.2s = 88.8s   router 16544ms
+        #     只预热 LLM  预热13.2s + chat 61.5s = 82.3s   router  1332ms
+        #     全量预热    预热30.8s + chat 18.0s = 57.6s   router   635ms  ← 最快
+        agent.warmup(verbose=False)
         # return_result=True 拿到结构化结果。
         # AnswerResult.__str__ 返回 .text，所以即使这里当字符串用也不会出错；
         # 但显式取 .text 语义更清楚，也便于把 sources/citations 一并输出。
@@ -134,7 +154,7 @@ def main() -> None:
         "answer":       answer,
         **extra,
     }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return out
 
 
 if __name__ == "__main__":

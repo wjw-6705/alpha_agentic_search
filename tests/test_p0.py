@@ -1485,6 +1485,49 @@ class TestLatencyObservability:
             f"错算到「来源归因」头上了（用户报的 6.1s 就是这个）"
         )
 
+    def test_rewrite_does_not_absorb_preceding_work(self, agent, monkeypatch):
+        """各阶段不得把「上一个事件之后、自己开始之前」的工作算成自己的。
+
+        这是用户报的「Query 改写 56.0s」的精确复现。旧口径下 `_emit` 取
+        「距上一个事件」的差值，于是两个事件之间发生的一切都会被并进
+        后一个事件 —— 用户单独跑 rewriter 只要 1.2s，链路里却显示 56s。
+
+        构造方式：把慢操作放在 **router 事件之前**（L1 缓存查询），
+        它既不属于 router 也不属于 rewrite。
+          · 旧口径：router = L1查询 + 工具路由 → 被污染，数字虚高
+          · 新口径：router 只计 route_and_call 自身 → 干净
+        断言 router 干净，就同时守住了"每段只计自己"这条规则。
+        """
+        import time as _t
+        import src.core.agent as agent_mod
+
+        monkeypatch.setattr(agent_mod, "route_and_call",
+                            lambda q: {"tool": "NO_TOOL", "args": {}, "ok": False,
+                                       "result": None, "error": None,
+                                       "error_kind": None})
+        monkeypatch.setattr(agent_mod, "query_rewrite_route",
+                            lambda q, **kw: q)
+
+        # 关键：让 router 事件**之前**的工作变慢。
+        # _l1_get 处在 chat() 开头、router 之前，是这个位置上的真实调用。
+        orig_l1 = type(agent)._l1_get
+
+        def _slow_l1(self, *a, **kw):
+            _t.sleep(0.4)
+            return orig_l1(self, *a, **kw)
+
+        monkeypatch.setattr(type(agent), "_l1_get", _slow_l1)
+
+        evs: list[dict] = []
+        agent.chat("量子退火是什么", verbose=False, on_event=evs.append)
+        by_stage = {e["stage"]: e["elapsed_ms"] for e in evs}
+
+        assert by_stage["router"] < 200, (
+            f"router 记了 {by_stage['router']}ms —— 工具路由已被 mock 成瞬时返回，"
+            f"这个数字说明它吞掉了发生在自己之前的 L1 查询耗时。"
+            f"同一个缺陷在真实链路上表现为「Query 改写 56s」"
+        )
+
     def test_citation_parsing_is_actually_fast(self):
         """反证：来源归因本身极快，不可能是 6 秒的来源。
 
@@ -2882,13 +2925,47 @@ class TestLocationSingleFlight:
         assert cp._loc_inflight is None
 
 
+class TestCliStdoutIsPureJson:
+    """`scripts/search.py` 的 stdout 是对外 JSON 契约，不得被进度信息污染。
+
+    实测这个契约曾长期是坏的：底层 searcher / embedder / wiki / qa_cache
+    都直接 print 到 stdout，脚本输出首行是 "[searcher] 尝试 IQS..."，
+    外部 Skill 的 json.loads 必然抛异常。修法是把整段处理的 stdout
+    重定向到 stderr，只在最后把 JSON 打到真正的 stdout。
+
+    这里用静态检查而非真实调用：跑一次完整检索要几十秒且依赖网络/模型，
+    不适合放进单测。检查两点结构特征即可锁住修法不被回退。
+    """
+
+    def test_output_is_redirected(self):
+        import pathlib
+        src = pathlib.Path("scripts/search.py").read_text(encoding="utf-8")
+        assert "redirect_stdout" in src, (
+            "scripts/search.py 未重定向 stdout —— 底层库的 print 会污染 "
+            "JSON 输出，外部调用方 json.loads 会失败"
+        )
+        assert "file=_real_stdout" in src, (
+            "最终 JSON 必须显式打到重定向前保存的真 stdout，"
+            "否则它会跟进度信息一起被引到 stderr，调用方什么也拿不到"
+        )
+
+    def test_cli_calls_warmup(self):
+        """不预热反而更慢（88.8s vs 57.6s），见脚本内实测数据。"""
+        import pathlib
+        src = pathlib.Path("scripts/search.py").read_text(encoding="utf-8")
+        assert ".warmup(" in src, (
+            "scripts/search.py 未调用 warmup —— 实测不预热总耗时 88.8s，"
+            "全量预热 57.6s，加载成本只是被挪进 chat 且与 LLM 争内存"
+        )
+
+
 class TestPrefetchCoversAllEntryPoints:
     """预取必须放在 `__init__`，不能只放 `warmup()`。
 
-    实测发现 `scripts/search.py`（一次性 CLI 入口）**根本不调 warmup()**：
-        $ grep -c '\\.warmup(' scripts/search.py  →  0
-    只放 warmup 的话这条路径完全享受不到预取。而 `__init__` 是所有入口的
-    **唯一必经之地**，放那里才真正全覆盖。
+    历史上 `scripts/search.py`（一次性 CLI 入口）**根本不调 warmup()**，
+    只放 warmup 的话这条路径完全享受不到预取。该脚本现已补上 warmup，
+    但这条约束仍然成立：`__init__` 是所有入口的**唯一必经之地**，
+    新增入口不一定记得调 warmup，放 `__init__` 才真正全覆盖。
     """
 
     def test_init_triggers_prefetch(self, monkeypatch):
