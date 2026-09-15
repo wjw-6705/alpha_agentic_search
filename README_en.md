@@ -82,8 +82,16 @@ ollama serve
 conda create -n search-agent python=3.11 && conda activate search-agent
 pip install -r requirements.txt
 
-# 3) The summary stage defaults to DeepSeek (OpenAI-compatible protocol)
-export DEEPSEEK_API_KEY="sk-xxx"
+# 3) The rewriter / summary stages use an OpenAI-compatible remote model (Tokenverse gateway by default)
+export TOKENVERSE_API_KEY="xxx"
+#    Or switch back to the official DeepSeek API: see the commented block in models_config.py
+# export DEEPSEEK_API_KEY="sk-xxx"
+
+# 4) L4 web search (optional; with none configured L4 returns empty and the system still runs on L1/L2/L3/L5)
+#    Chain: IQS → Tavily → Serper → DDG → Bing — whichever is configured gets used. See §5.8
+export IQS_API_KEY="xxx"        # Recommended: returns body text in a single request, no second fetch
+export TAVILY_API_KEY="tvly-xxx"
+export SERPER_API_KEY="xxx"     # DDG needs no key and acts as the last resort
 ```
 
 ### 1.2 Running
@@ -284,13 +292,31 @@ from src.configs.prompts import PROMPTS, render
 # src/configs/models_config.py
 "summary": {
     "provider": "openai",                 # ollama (local) / openai (any OpenAI-compatible API)
-    "model":    "deepseek-v4-flash",
-    "base_url": "https://api.deepseek.com",
-    "api_key_env": "DEEPSEEK_API_KEY",
+    "model":    TOKENVERSE_MODEL_PRO,     # defaults to "deepseek-v4-pro-0813"
+    "base_url": TOKENVERSE_BASE_URL,
+    "api_key_env": "TOKENVERSE_API_KEY",
     "temperature": 0.7,
     "extra": {},                          # passed through to the provider, e.g. {"think": False}
 }
 ```
+
+Three stages by default: `router` runs on local ollama (routing needs determinism and is the most
+frequently called stage), while `rewriter` and `summary` go through the Tokenverse gateway.
+
+> ⚠️ **Do not "simplify" away the date suffix in model names.** Measured on the same gateway,
+> with the same key, issuing requests concurrently:
+>
+> ```
+> deepseek-v4-pro          0/5 succeeded   ← 502 no available maas nodes
+> deepseek-v4-flash        404             ← Model not found or offline
+> deepseek-v4-pro-0813     5/5 succeeded   avg 1.5s
+> deepseek-v4-flash-0731   5/5 succeeded   avg 1.1s
+> ```
+>
+> The 502 is particularly insidious: it *looks* like a transient server-side fault that will clear up,
+> but it is in fact **permanent** (0 out of 5 attempts succeeded). Misusing it shows up as the
+> hard-to-diagnose degradation "the rewriter always silently falls back to rule-based rewriting".
+> Override the model names with `TOKENVERSE_MODEL_PRO` / `TOKENVERSE_MODEL_FLASH`.
 
 Want `gpt-4o-mini` for summary? Edit `STAGES["summary"]`, `export OPENAI_API_KEY=...`, and you're done — no business file touched.
 
@@ -305,7 +331,7 @@ Ordinary retrieval no longer calls a bare `web_search`; it goes through the full
 | **L1** | QA Cache | diskcache / redis (`src/cache/qa_cache.py`) | written on hit | High-frequency Q&A, milliseconds |
 | **L2** | Commonsense | FAISS + **Wikipedia dump** | offline batch | Textbook knowledge |
 | **L3** | History | FAISS (incremental) | **async write on every successful answer** | User preference / reusable reasoning |
-| **L4** | Web | live (`src/search/searcher.py`) | real-time | News, time-sensitive |
+| **L4** | Web | live (`src/search/searcher.py`, IQS → Tavily → Serper → DDG → Bing) | real-time | News, time-sensitive |
 | **L5** | Knowledge Graph | SQLite + **Wikidata truthy** | offline batch | Structured facts, multi-hop capable |
 
 For unified encoding (BGE-M3), offline index construction and a full parameter reference, see **[`src/rag/README.md`](src/rag/README.md)**.
@@ -592,6 +618,8 @@ The user question is also wrapped in `<question>`: if only the evidence were tag
 | **Per-layer latency budget** | `src/rag/config.py` | 5s offline / 8s for L4. A layer that misses its deadline is recorded as empty and the rest are fused as usual — graceful degradation rather than total failure |
 | **Soft timeout abandonment** | `src/rag/retriever.py` | `ThreadPoolExecutor` cannot interrupt a started task, so a timed-out thread **will finish anyway**. Since the cost is already paid, a short grace period (1.0–1.5s) takes one more look: accept whatever finished, truly abandon only the rest |
 | **DDG fast failure** | `src/configs/config.py` | Per-attempt timeout 15s→8s, retries 3→2. Search-engine latency is heavy-tailed; beyond 8s you are essentially rate-limited, and retrying with a different backend has a higher success rate |
+| **Search channel ordering** | `src/search/searcher.py` | Keyed channels (IQS/Tavily/Serper) generally return within 1s, while DDG is unauthenticated and rate-limited per IP, with a 16.3s worst case that already exceeds L4's 9.5s budget — hence DDG was demoted from 2nd to 4th. See §5.8 |
+| **Tool-layer total deadline** | `src/tools/_http.py` / `src/tools/arxiv.py` | "3 ladder levels × 3 retries × 20s" multiplies into 180s. Parsing `Retry-After` plus a `deadline` total budget caps it at 12s. See §5.9 |
 | **Model residency + warmup** | `src/configs/models_config.py` / `src/core/llm_client.py` | `keep_alive=-1` prevents ollama from unloading the model after 5 idle minutes; `warmup_all()` shifts loading cost to startup |
 | **Route on the original query** | `src/rag/retriever.py` | The rewriter may inject the current year into a historically cumulative question, causing it to be misjudged as time-sensitive and forced online. Time-sensitivity is a property of **user intent**, not of the rewritten text |
 | **Geolocation prefetch** | `src/core/agent.py` / `src/pipeline/context_provider.py` | IP geolocation measures 500–1580 ms; it is prefetched in a background thread in `__init__`, with single-flight deduplication against concurrent duplicate requests |
@@ -643,6 +671,102 @@ Pure regex, no network, no dependencies, microsecond-level; measured 12% noise r
 > entries are never re-cleaned, so old and new policies coexist, and you can never recover the original
 > for comparison. This is the general principle of **performing lossy transformations as late as possible**.
 
+### 5.8 L4 Search Channel Orchestration (`src/search/searcher.py`)
+
+L4 does not rely on a single search engine. It is a fallback chain ordered by **body-text completeness × stability**:
+
+```
+IQS → Tavily → Serper → DDG → DDG(short query) → Bing
+```
+
+The first channel returning a non-empty result wins; empty is returned only if all fail. Results go into a shared diskcache.
+
+**Why IQS comes first**: every other channel returns snippets (a search summary of a few hundred characters).
+Getting the body text requires a second pass through `fetcher.py` to fetch each URL — an extra serial network round trip.
+Alibaba Cloud [IQS](https://help.aliyun.com/zh/document_detail/2883041.html) returns `mainText` in the **same request**,
+collapsing "search → fetch" from two hops into one. Measured:
+
+| | Latency | Results | First-result body |
+|---|---|---|---|
+| IQS | **0.4 s** | 5 | **2828 chars** |
+| Tavily + fetcher | several seconds | 5 | needs a second fetch |
+
+**Why DDG dropped from 2nd to 4th**: DDG needs no login and no key, which is why it originally sat near the front.
+But it is also the **slowest and least stable** channel — no authentication means per-IP rate limiting, and on a cache
+miss it measures 16–38 seconds, whereas keyed channels generally return within 1 second. More importantly, its worst
+case **exceeds the L4 budget**:
+
+```
+DDG       : 8s timeout × (1+2 retries) + 0.3–1.0s backoff  ≈ 16.3 s
+L4 budget : L4_TIMEOUT_SEC 8.0 + L4_GRACE_SEC 1.5          =  9.5 s
+```
+
+16.3 s is **1.7×** 9.5 s — meaning that when DDG hits its worst case, L4 has **necessarily** already given up waiting.
+This is structural, not jitter. The symptom looks a lot like "the program hung":
+
+```
+[retriever] ⏱️ L4 web fallback exceeded 8.0s+1.5s grace, giving up on the network
+You > [searcher] DDG returned 5 results        ← the results came back, but nobody wants them anymore
+```
+
+**This is not a hang**: `ThreadPoolExecutor` cannot interrupt a started task, so the abandoned DDG thread still runs to
+completion and prints — landing right on top of the `You >` prompt that was already written. `input()` is waiting
+normally; just press Enter. With DDG demoted to 4th, the three keyed channels ahead of it almost always hit within a
+second, so this path is rarely reached in practice.
+
+**Configuration** (`src/configs/config.py`; every field is env-overridable):
+
+```bash
+export IQS_API_KEY="xxx"          # unset → the channel is skipped and the chain degrades seamlessly to Tavily
+```
+
+| Setting | Default | Notes |
+|---|---|---|
+| `IQS_API_KEY` | `""` | Empty → skip this channel |
+| `IQS_ENDPOINT` | `https://cloud-iqs.aliyuncs.com/search/unified` | Unified search endpoint |
+| `IQS_ENGINE_TYPE` | `LiteAdvanced` | Engine tier |
+| `IQS_RETURN_MAIN_TEXT` | `true` | Turning it off degrades IQS to an ordinary snippet channel, losing its only advantage |
+| `IQS_TIMEOUT` | `12` | Per-request timeout (seconds) |
+| `IQS_MAX_QUERY_CHARS` | `500` | Query truncation length |
+
+> ⚠️ **`numResults` must be passed as a string**: the server parses this field as a string.
+> Passing an int is silently ignored and falls back to the default count — no error, the result count just doesn't match.
+
+Measured effect (query: "Where was the MOPD algorithm first proposed?"):
+
+```
+Before: L4 exceeded its budget and was abandoned → offline evidence only, confidence 0.88
+After : 5 L4_web segments fused into the evidence, confidence 0.97
+```
+
+### 5.9 Multiplicative Latency from "Ladder × Retry" in the Tool Layer
+
+Two independently reasonable retry policies, stacked, **multiply** into an unreasonable total. `src/tools/arxiv.py` measured 64.7 s:
+
+```
+3 ladder levels × 3 _http retries × 20s per-attempt timeout = 180 s (theoretical worst case)
+Single-word query "MOPD" → ladder degenerates to 1 level → 1 × 3 × 20 = 60 s (matches the measured 64.7s)
+```
+
+Neither layer is wrong on its own: the ladder relaxes the query to improve recall, and retries absorb jitter.
+The problem is that **nobody owns the total**.
+
+Three fixes:
+
+| Fix | Location | Notes |
+|---|---|---|
+| **Parse `Retry-After`** | `src/tools/_http.py` | 429 is **quota** rate limiting (per minute/hour), not a transient 5xx fault. Backing off 0.4 s and retrying guarantees another 429 — it just repeats the failure three times. Before this fix the header had **zero references** in the entire repo |
+| **Abandon long rate limits immediately** | `src/tools/_http.py` | `Retry-After > _MAX_RETRY_AFTER` (3 s) → raise immediately and fall back to generic retrieval instead of waiting pointlessly |
+| **Total deadline** | `_http.request()` / `arxiv.py` | `_TOTAL_BUDGET = 12.0`, progressively shrinking each attempt's `eff_timeout` and checking before each backoff whether it would overshoot |
+
+After the fix: single-word query 60 s → **12.0 s**, multi-word query 180 s → **12.0 s** (measured with a fake clock);
+in a real run `search_arxiv` alone takes 2.9 s, and the end-to-end router stage went from 64.7 s to 14.7 s.
+
+> **A testing trap**: an assertion like `assert elapsed <= _TOTAL_BUDGET` is **vacuously true** —
+> raise the budget to `1e9` and the assertion widens with it. Only mutation testing (deliberately
+> breaking the constant to see whether the test fails) exposed this. Assertions must contain a
+> **hard-coded** expected value, never a constant borrowed from the implementation under test.
+
 ---
 
 ## 6. Project Layout
@@ -677,7 +801,7 @@ alpha_agentic_search/
 │   │   └── followup.py           ★ Follow-up suggestions + streaming delimiter suppression
 │   │
 │   ├── search/               ── Web search ──
-│   │   └── searcher.py           Tavily → DDG → Serper → Bing fallback + result cache
+│   │   └── searcher.py           IQS → Tavily → Serper → DDG → Bing fallback + result cache
 │   │
 │   ├── configs/              ── Config tier (three entry points) ──
 │   │   ├── __init__.py           Aggregated exports: STAGES / PROMPTS / render / config
@@ -786,6 +910,8 @@ export RAG_ENABLE_SNIPPET_CLEAN=false   # disable snippet noise cleaning
 export RAG_RERANK_STRATEGY=bge          # enable second-stage rerank (rrf / bge / cascade / none)
 export FOLLOWUP_MODE=off                # disable follow-up suggestions
 export LLM_KEEP_ALIVE=30m               # ollama residency (default -1 = never unload)
+export TOKENVERSE_MODEL_PRO=deepseek-v4-pro-0813      # model for rewriter / summary
+export TOKENVERSE_MODEL_FLASH=deepseek-v4-flash-0731  # faster but slightly weaker tier
 export USER_CITY="Beijing"              # pin the city, skipping IP geolocation (zero latency)
 ```
 

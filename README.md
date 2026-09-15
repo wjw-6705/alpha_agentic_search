@@ -82,8 +82,16 @@ ollama serve
 conda create -n search-agent python=3.11 && conda activate search-agent
 pip install -r requirements.txt
 
-# 3) summary 阶段默认走 DeepSeek（OpenAI 兼容协议）
-export DEEPSEEK_API_KEY="sk-xxx"
+# 3) rewriter / summary 阶段走 OpenAI 兼容协议的远端模型（默认 Tokenverse 网关）
+export TOKENVERSE_API_KEY="xxx"
+#    或改回 DeepSeek 官方：见 §3 Stage 配置示例里的注释块
+# export DEEPSEEK_API_KEY="sk-xxx"
+
+# 4) L4 联网搜索（可选，全部不配时 L4 返回空，系统仍可用 L1/L2/L3/L5）
+#    链路 IQS → Tavily → Serper → DDG → Bing，配哪个就用哪个，详见 §5.8
+export IQS_API_KEY="xxx"        # 推荐：一次请求直接带回正文，无需二次抓取
+export TAVILY_API_KEY="tvly-xxx"
+export SERPER_API_KEY="xxx"     # DDG 无需 key，作为最后兜底
 ```
 
 ### 1.2 运行
@@ -278,13 +286,29 @@ from src.configs.prompts import PROMPTS, render
 # src/configs/models_config.py
 "summary": {
     "provider": "openai",                 # ollama（本地） / openai（含所有 OpenAI 兼容 API）
-    "model":    "deepseek-v4-flash",
-    "base_url": "https://api.deepseek.com",
-    "api_key_env": "DEEPSEEK_API_KEY",
+    "model":    TOKENVERSE_MODEL_PRO,     # 默认 "deepseek-v4-pro-0813"
+    "base_url": TOKENVERSE_BASE_URL,
+    "api_key_env": "TOKENVERSE_API_KEY",
     "temperature": 0.7,
     "extra": {},                          # 透传给 provider，如 {"think": False}
 }
 ```
+
+默认三个 stage：`router` 走本地 ollama（路由要确定性且调用最频繁），
+`rewriter` / `summary` 走 Tokenverse 网关。
+
+> ⚠️ **模型名不要“简化”掉日期后缀。** 同一个网关、同一把 key、同时发请求实测：
+>
+> ```
+> deepseek-v4-pro          0/5 成功   ← 502 no available maas nodes
+> deepseek-v4-flash        404        ← Model not found or offline
+> deepseek-v4-pro-0813     5/5 成功   avg 1.5s
+> deepseek-v4-flash-0731   5/5 成功   avg 1.1s
+> ```
+>
+> 502 特别阴：它看起来像“服务端临时故障、过会就好”，实际上是**恒久**的（连打 5 次全挂）。
+> 误用会表现为“rewriter 总是静默回退到规则改写”这种难查的降级。
+> 可用 `TOKENVERSE_MODEL_PRO` / `TOKENVERSE_MODEL_FLASH` 覆盖默认模型名。
 
 把 summary 换成 `gpt-4o-mini`？只改 `STAGES["summary"]` 并 `export OPENAI_API_KEY=...`，无需动任何业务文件。
 
@@ -299,7 +323,7 @@ from src.configs.prompts import PROMPTS, render
 | **L1** | QA Cache | diskcache / redis（`src/cache/qa_cache.py`） | 命中即写 | 高频问答，毫秒级 |
 | **L2** | Commonsense | FAISS + **Wikipedia dump** | 离线批处理 | 教科书常识 |
 | **L3** | History | FAISS（增量） | **每次成功回答异步写** | 用户偏好 / 复用推理 |
-| **L4** | Web | 实时联网（`src/search/searcher.py`） | 实时 | 时事、时间敏感 |
+| **L4** | Web | 实时联网（`src/search/searcher.py`，IQS → Tavily → Serper → DDG → Bing） | 实时 | 时事、时间敏感 |
 | **L5** | Knowledge Graph | SQLite + **Wikidata truthy** | 离线批处理 | 结构化事实，支持多跳 |
 
 统一编码（BGE-M3）、离线索引构建、各层参数速查等细节，见 **[`src/rag/README.md`](src/rag/README.md)**。
@@ -572,6 +596,8 @@ TTL 应与"答案的期望半衰期"匹配，而不是一个全局常量：
 | **分层延迟预算** | `src/rag/config.py` | 离线层 5s / L4 联网 8s。到点未返回的层记为空结果，其余层照常融合 —— 优雅降级而非整体失败 |
 | **超时软放弃** | `src/rag/retriever.py` | `ThreadPoolExecutor` 无法中断已启动的任务，所以超时的线程**必然会跑完**。既然成本已付，就给一个短宽限期（1.0~1.5s）再看一眼：已完成的收下，仍未完成的才真正放弃 |
 | **DDG 快速失败** | `src/configs/config.py` | 单次超时 15s→8s、重试 3→2 次；搜索引擎响应分布重尾，超过 8s 基本是被限流，换 backend 重试的成功率更高 |
+| **搜索通道排序** | `src/search/searcher.py` | 带 key 的通道（IQS/Tavily/Serper）普遍 1s 内返回，DDG 免鉴权但按 IP 限流、最坏 16.3s 已超出 L4 的 9.5s 预算 —— 故把 DDG 从第 2 位降到第 4 位，详见 §5.8 |
+| **工具层总时限** | `src/tools/_http.py` / `src/tools/arxiv.py` | 「阶梯 3 级 × 重试 3 次 × 20s」相乘成 180s。解析 `Retry-After` + `deadline` 总预算封顶 12s，详见 §5.9 |
 | **模型常驻 + 预热** | `src/configs/models_config.py` / `src/core/llm_client.py` | `keep_alive=-1` 让 ollama 模型不因空闲 5 分钟被卸载；`warmup_all()` 把加载成本提前到启动期 |
 | **路由用原始 query** | `src/rag/retriever.py` | rewriter 可能给历史累计型问题凭空补上当前年份，导致被误判为时效敏感而强制联网。时效性是**用户意图**的属性，不该由改写结果决定 |
 | **地理位置预取** | `src/core/agent.py` / `src/pipeline/context_provider.py` | IP 定位实测 500~1580ms，在 `__init__` 用后台线程预取，并用 single-flight 去重避免并发重复请求 |
@@ -668,6 +694,99 @@ L4 的 snippet 并不是干净正文。实测 Tavily 结果中位数 1339 字，
 > ⚠️ **证据总预算一字未增** —— 这只改变"预算怎么分"，不改变"预算是多少"。
 > 因此没有额外 token 成本，也不增加任何延迟。
 
+### 5.8 L4 搜索通道编排（`src/search/searcher.py`）
+
+L4 联网不依赖单一搜索引擎，而是一条**按「正文完整度 × 稳定性」排序**的降级链：
+
+```
+IQS → Tavily → Serper → DDG → DDG(短 query) → Bing
+```
+
+任一通道返回非空即停止，全部失败才返回空。结果统一进 diskcache。
+
+**为什么 IQS 排第一**：其余通道返回的都是 snippet（百来字的搜索摘要），
+要拿到正文必须再跑一趟 `fetcher.py` 逐 URL 抓取 —— 这是一次串行的额外网络往返。
+阿里云 [IQS](https://help.aliyun.com/zh/document_detail/2883041.html) 在**同一个请求**里
+直接带回 `mainText` 正文，把「搜索 → 抓取」两跳压成一跳。实测：
+
+| | 耗时 | 结果数 | 首条正文 |
+|---|---|---|---|
+| IQS | **0.4 s** | 5 | **2828 字** |
+| Tavily + fetcher | 数秒 | 5 | 需二次抓取 |
+
+**为什么 DDG 从第 2 位降到第 4 位**：DDG 免登录、无需 key，所以最初被放在靠前位置。
+但它同时也是**最慢、最不稳定**的一路 —— 无鉴权意味着按 IP 限流，实测未命中缓存时
+要 16~38 秒，而带 key 的通道普遍 1 秒内返回。更关键的是它的最坏耗时**超出了 L4 的预算**：
+
+```
+DDG   : 8s 超时 × (1+2 重试) + 0.3~1.0s 退避  ≈ 16.3 s
+L4 预算: L4_TIMEOUT_SEC 8.0 + L4_GRACE_SEC 1.5 = 9.5 s
+```
+
+16.3 s 是 9.5 s 的 **1.7 倍** —— 也就是说 DDG 走到最坏情况时，L4 **必然**已经放弃等待。
+这是结构性的，不是偶发抖动。此时会看到一个很像「程序卡死」的现象：
+
+```
+[retriever] ⏱️ L4 web 兜底超预算 8.0s+1.5s 宽限，放弃联网
+You > [searcher] DDG 命中 5 条        ← 结果回来了，但已经没人要了
+```
+
+**这不是卡死**：`ThreadPoolExecutor` 无法中断已启动的任务，那个被放弃的 DDG 线程
+仍会跑完并打印，恰好覆盖在已经打出的 `You >` 提示符上。此时 `input()` 正常等待输入，
+直接敲回车即可。把 DDG 降到第 4 位后，前面三路有 key 的通道基本都能在 1 秒内命中，
+这条路径在实践中很少再被走到。
+
+**配置**（`src/configs/config.py`，全部可用环境变量覆盖）：
+
+```bash
+export IQS_API_KEY="xxx"          # 不设置则该通道直接跳过，链路无缝降级到 Tavily
+```
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `IQS_API_KEY` | `""` | 为空时跳过该通道 |
+| `IQS_ENDPOINT` | `https://cloud-iqs.aliyuncs.com/search/unified` | 统一搜索接口 |
+| `IQS_ENGINE_TYPE` | `LiteAdvanced` | 引擎档位 |
+| `IQS_RETURN_MAIN_TEXT` | `true` | 关掉就退化成普通 snippet 通道，失去唯一优势 |
+| `IQS_TIMEOUT` | `12` | 单次请求超时（秒） |
+| `IQS_MAX_QUERY_CHARS` | `500` | query 截断长度 |
+
+> ⚠️ **`numResults` 必须传字符串**：服务端按字符串解析这个字段，
+> 传 int 会被忽略并静默退回默认条数 —— 不报错，只是结果数对不上。
+
+实测效果（query：「MOPD 这种算法最早是在哪里被提出来的」）：
+
+```
+接入前：L4 超预算放弃 → 仅离线证据作答，置信度 0.88
+接入后：L4_web 5 条融合入证据，置信度 0.97
+```
+
+### 5.9 工具层的「阶梯 × 重试」延迟相乘
+
+两层各自合理的重试策略叠在一起，会**相乘**成一个不合理的总时长。`src/tools/arxiv.py` 实测 64.7 s：
+
+```
+检索阶梯 3 级 × _http 重试 3 次 × 单次超时 20s = 180 s（理论最坏）
+单词 query「MOPD」→ 阶梯退化为 1 级 → 1 × 3 × 20 = 60 s（与实测 64.7s 吻合）
+```
+
+没有任何一层是错的：阶梯放宽是为了提高召回，重试是为了兜住抖动。问题出在**没有人为总时长负责**。
+
+三处修复：
+
+| 修复 | 位置 | 说明 |
+|---|---|---|
+| **解析 `Retry-After`** | `src/tools/_http.py` | 429 是**配额**限流（按分钟/小时计），不是 5xx 那种瞬时故障。退避 0.4 s 再打必然又是 429 —— 只是把失败重复三遍。修复前该响应头在全仓库**零引用** |
+| **长限流立即放弃** | `src/tools/_http.py` | `Retry-After > _MAX_RETRY_AFTER`（3 s）→ 直接抛错降级到通用检索，不做无谓等待 |
+| **总时限 `deadline`** | `_http.request()` / `arxiv.py` | `_TOTAL_BUDGET = 12.0`，逐级递减地压缩每次的 `eff_timeout`，并在退避前预判是否会越界 |
+
+修复后：单词 query 60 s → **12.0 s**，多词 query 180 s → **12.0 s**（模拟时钟实测）；
+真实调用 `search_arxiv` 单独 2.9 s，端到端 router 阶段 64.7 s → 14.7 s。
+
+> **一个测试陷阱**：`assert 耗时 <= _TOTAL_BUDGET` 这样的断言是**永真**的 ——
+> 把预算调到 `1e9`，断言也跟着放宽。变异测试（故意把常量改坏，看测试是否失败）
+> 才暴露出这点。断言里必须写**硬编码**的期望值，不能引用被测实现的常量。
+
 ---
 
 ## 6. 目录结构
@@ -704,7 +823,7 @@ alpha_agentic_search/
 │   │   └── followup.py           ★ 追问推荐 + 流式分隔符抑制（澄清提问为预留特性）
 │   │
 │   ├── search/               ── 联网检索 ──
-│   │   └── searcher.py           Tavily → DDG → Serper → Bing 兜底 + 结果缓存
+│   │   └── searcher.py           IQS → Tavily → Serper → DDG → Bing 兜底 + 结果缓存
 │   │
 │   ├── configs/              ── 配置层（三个入口，改这里就够） ──
 │   │   ├── __init__.py           聚合导出 STAGES / PROMPTS / render / config
@@ -814,6 +933,8 @@ export RAG_ENABLE_SNIPPET_CLEAN=false   # 关 snippet 噪声清洗
 export RAG_RERANK_STRATEGY=bge          # 启用二阶精排（rrf / bge / cascade / none）
 export FOLLOWUP_MODE=off                # 关追问推荐
 export LLM_KEEP_ALIVE=30m               # ollama 模型驻留时长（默认 -1 永不卸载）
+export TOKENVERSE_MODEL_PRO=deepseek-v4-pro-0813      # rewriter / summary 的模型名
+export TOKENVERSE_MODEL_FLASH=deepseek-v4-flash-0731  # 更快但能力略弱的档位
 export USER_CITY="北京"                  # 显式指定城市，跳过 IP 定位（零延迟）
 ```
 

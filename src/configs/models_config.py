@@ -117,6 +117,22 @@ OPENAI_API_KEY_ENV: str = "OPENAI_API_KEY"
 TOKENVERSE_BASE_URL: str = os.getenv("TOKENVERSE_BASE_URL", "https://tokenverse.corp.kuaishou.com/v1")
 TOKENVERSE_API_KEY_ENV: str = "TOKENVERSE_API_KEY"
 
+# ---------- Tokenverse 的模型名：为什么带日期后缀 ----------
+# ⚠️ 不要把这两个名字“简化”成 deepseek-v4-pro / deepseek-v4-flash。
+#
+# 【实测】同一个网关、同一把 key，同时发请求：
+#     deepseek-v4-pro          0/5 成功  ← 502 no available maas nodes
+#     deepseek-v4-flash        404      ← Model not found or offline
+#     deepseek-v4-pro-0813     5/5 成功  avg 1.5s
+#     deepseek-v4-flash-0731   5/5 成功  avg 1.1s
+#
+# 不带日期的别名在这个网关上要么不存在（404），要么没有挂载后端
+# 节点（502）。502 特别阴：它看起来像“服务端临时故障、过会就好”，
+# 实际上是**恒久**的 —— 连打 5 次全挂。误用它会表现为
+# “rewriter 总是静默回退到规则改写”这种难查的降级。
+TOKENVERSE_MODEL_PRO: str = os.getenv("TOKENVERSE_MODEL_PRO", "deepseek-v4-pro-0813")
+TOKENVERSE_MODEL_FLASH: str = os.getenv("TOKENVERSE_MODEL_FLASH", "deepseek-v4-flash-0731")
+
 
 # ---------- 各阶段配置 ----------
 # key = stage 名称；约定的 stage：
@@ -143,9 +159,9 @@ STAGES: dict[str, dict[str, Any]] = {
     #     "temperature": 0.2,
     #     "extra": {"think": False},
     # },
-    "rewriter": {                   # 可切换成tokenverse方式
+    "rewriter": {                   # Tokenverse 网关
         "provider": "openai",
-        "model": "deepseek-v4-pro",
+        "model": TOKENVERSE_MODEL_PRO,
         "base_url": TOKENVERSE_BASE_URL,
         "api_key_env": TOKENVERSE_API_KEY_ENV,
         "temperature": 0.2,
@@ -154,14 +170,25 @@ STAGES: dict[str, dict[str, Any]] = {
         # 但配置层就不该带上与当前 provider 无关的字段。
         "extra": {},
     },
-    "summary": {
-        "provider": "openai",         # DeepSeek 走 openai 兼容协议
-        "model": "deepseek-v4-flash",
-        "base_url": DEEPSEEK_BASE_URL,
-        "api_key_env": DEEPSEEK_API_KEY_ENV,
+
+    "summary": {                    # Tokenverse 网关
+        "provider": "openai",
+        "model": TOKENVERSE_MODEL_PRO,
+        "base_url": TOKENVERSE_BASE_URL,
+        "api_key_env": TOKENVERSE_API_KEY_ENV,
         "temperature": 0.7,
         "extra": {},
     },
+
+    # 改回 DeepSeek 官方 API（需 DEEPSEEK_API_KEY 且账户有余额）：
+    # "summary": {
+    #     "provider": "openai",         # DeepSeek 走 openai 兼容协议
+    #     "model": "deepseek-v4-flash",
+    #     "base_url": DEEPSEEK_BASE_URL,
+    #     "api_key_env": DEEPSEEK_API_KEY_ENV,
+    #     "temperature": 0.7,
+    #     "extra": {},
+    # },
     # 示例：想给 summary 阶段挂一个备份 OpenAI 模型，可以这样写：
     # "summary_backup": {
     #     "provider": "openai",
