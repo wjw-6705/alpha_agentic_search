@@ -448,34 +448,29 @@ def main():
     #         ┌────────────┐   ┌────────────┐   ┌────────────┐
     #         │ Producer 1 │   │ Producer 2 │   │ Producer N │   (CPU 进程)
     #         └─────┬──────┘   └─────┬──────┘   └─────┬──────┘
-    #               │                │                │
+    #                │
     #               │ 领 offset      │ 领 offset       │ 领 offset
     #               ▼                ▼                ▼
     #         ┌──────────────── global_counter (④) ──────────────────┐
-    #         │        大家轮流 +=batch_size，拿到自己的 offset          │
-    #         └───────────────────────────────────────────────────────┘
-    #               │                │                │
+    #        大家轮流 +=batch_size，拿到自己的 offset
+    #                │
     #               │ put(super_batch, offset)                        (②)
     #               ├────────────────┼────────────────┤
     #               ▼                ▼                ▼
     #          ┌──────────────────── task_queue ────────────────────┐
-    #          │ [(offset=0, texts=[...256 条])                     │
+    # [(offset=0, texts=[...256 条])
     #          │  (offset=256, texts=[...256 条])                   │  ← 最多堆 32 包
-    #          │  ...                                               │
-    #          └────────────────────────────────────────────────────┘
+    #  ...
     #                                │
     #                                ▼
-    #                        ┌──────────────┐
     #                        │  Consumer    │  (GPU 进程 / 主进程)
-    #                        │  bge-m3 编码  │
-    #                        │  写 emb[offset:offset+256] │
+    #  bge-m3 编码
+    #  写 emb[offset:offset+256]
     #                        └──────┬───────┘
     #                               │
     #                               ▼
-    #                        ┌──────────────┐
     #                        │ progress_queue (③)  ← Producer 完事时 put(SENTINEL)
     #                        │                   Consumer 收到 N 个 SENTINEL 就退出
-    #                        └──────────────┘
     ctx = mp.get_context("spawn")   # ① 配合 CUDA 必须用 spawn（macOS，  默认就是 spawn；Linux 默认还是 fork，显式设置保持一致）
     # 为何要设置两个队列:
     #   1. task_queue: 传送待编码的大对象（几百条文本）

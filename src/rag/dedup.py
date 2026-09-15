@@ -120,9 +120,7 @@ except Exception:                        # pragma: no cover - numpy 是硬依赖
     _np = None                           # type: ignore
 
 
-# ============================================================
 #                        参数
-# ============================================================
 # 近重判定阈值：余弦 >= 此值视为「同一份文本」。见模块 docstring 的分布表。
 # 偏高是刻意的：漏删浪费 1 个席位，误删可能丢掉答案，代价不对称。
 NEAR_DUP_THRESHOLD: float = float(os.getenv("RAG_NEAR_DUP_THRESHOLD", "0.95"))
@@ -148,9 +146,7 @@ MMR_LAMBDA: float = float(os.getenv("RAG_MMR_LAMBDA", "0.7"))
 EMBEDDING_META_KEY: str = "embedding"
 
 
-# ============================================================
 #                      内部工具
-# ============================================================
 def _domain_of(url: str) -> str:
     """取 url 的注册域名（用于日志与「同域加权」的辅助判断）。
 
@@ -263,9 +259,7 @@ def _resolve_vectors(
     return mat / norms
 
 
-# ============================================================
 #            阶段 A：近重去重（硬删，事实判断）
-# ============================================================
 def drop_near_duplicates(
     passages: list[Passage],
     embedder=None,
@@ -346,9 +340,7 @@ def drop_near_duplicates(
     return [passages[i] for i in kept_idx]
 
 
-# ============================================================
 #          阶段 B：MMR 多样性重排（软偏好，权衡判断）
-# ============================================================
 def mmr_rerank(
     passages: list[Passage],
     embedder=None,
@@ -453,9 +445,7 @@ def mmr_rerank(
     return [passages[i] for i in selected]
 
 
-# ============================================================
 #                     对外统一入口
-# ============================================================
 def _run_stages(
     passages: list[Passage],
     embedder,
@@ -597,9 +587,7 @@ def diversify(
     if not layers:
         return _run_stages(passages, embedder, top_k, use_dup, use_mmr, verbose)
 
-    # ══════════════════════════════════════════════════════════════════
     # 分层模式：只把目标层的段落送去编码
-    # ══════════════════════════════════════════════════════════════════
     # 拆开处理再合并。合并方式是这里唯一有技术含量的地方，先说清楚
     # 两个**都不能用**的直觉做法：
     #

@@ -41,9 +41,7 @@ from wiki_rag.retriever import WikiRetriever
 from wiki_rag.hybrid import hybrid_retrieve, build_default_reranker
 
 
-# =============================================================================
 # 老 demo：mention / qid 层测试
-# =============================================================================
 
 def demo_link(linker: Linker, mention: str, query: str | None):
     print(f"\n=== link(mention={mention!r}, query={query!r}) ===")
@@ -67,9 +65,7 @@ def demo_qid(kg: KGStore, qid: str):
     print(kg.to_context(qid))
 
 
-# =============================================================================
 # 端到端 KG demo：直接调用 KGRetriever
-# =============================================================================
 
 def demo_end_to_end(kg_retr: KGRetriever,
                     query: str,
@@ -94,9 +90,7 @@ def demo_end_to_end(kg_retr: KGRetriever,
         print(f"    {preview} ...")
 
 
-# =============================================================================
 # 混合检索 demo：本地 Wiki + Web + KG + Rerank
-# =============================================================================
 
 def fake_web_search(query: str, k: int):
     """占位：换成真实 web 搜索 API（Bing / SerpAPI / Tavily 等）。"""
@@ -147,9 +141,7 @@ def demo_hybrid(query: str,
         print(f"    {preview} ...\n")
 
 
-# =============================================================================
 # CLI
-# =============================================================================
 
 def main():
     ap = argparse.ArgumentParser()

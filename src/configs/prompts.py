@@ -19,11 +19,8 @@ from __future__ import annotations
 from typing import Any
 
 
-# ============================================================
 # 主控对话的 system prompt（summary 阶段）
-# ============================================================
 # 改造说明
-# --------------------
 # 1. 资料格式从「[n] 标题 + URL + 摘要」的纯文本改为
 #    `<evidence><doc id="n" .../></evidence>` 结构化定界
 #    （见 evidence.build_evidence_block），所以这里的表述同步更新。
@@ -153,9 +150,7 @@ def build_summary_system(context: str | None = None) -> str:
     return _build_summary_system().format_map(_SafeDict({"context": context}))
 
 
-# ============================================================
 # Query 改写 prompt（rewriter 阶段）
-# ============================================================
 REWRITER_TEMPLATE: str = """你是一个搜索 query 优化专家。
 
 {context}
@@ -183,9 +178,7 @@ REWRITER_TEMPLATE: str = """你是一个搜索 query 优化专家。
 [改写后的搜索 query]"""
 
 
-# ============================================================
 # 工具路由 prompt（router 阶段）
-# ============================================================
 ROUTER_TEMPLATE: str = """你是一个工具调用路由器。下面是你可以使用的工具：
 
 {tool_list}
@@ -212,9 +205,7 @@ ROUTER_TEMPLATE: str = """你是一个工具调用路由器。下面是你可以
 [输出]"""
 
 
-# ============================================================
 # 注册表：key → 模板
-# ============================================================
 PROMPTS: dict[str, str] = {
     "summary_system": SUMMARY_SYSTEM,
     "rewriter": REWRITER_TEMPLATE,

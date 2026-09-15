@@ -146,9 +146,7 @@ def _openai_safe_extra(extra: dict[str, Any]) -> dict[str, Any]:
 _OLLAMA_ONLY_KEYS: frozenset[str] = frozenset({"think", "keep_alive", "options"})
 
 
-# ============================================================
 # 非流式 Provider 适配层
-# ============================================================
 def _resolve_timeout(extra: dict[str, Any], default: float) -> tuple[float, dict[str, Any]]:
     """从 extra 里取出 `timeout`（若有），返回 (超时秒数, 剔除后的 extra)。
 
@@ -229,9 +227,7 @@ def _call_openai(
     return resp.choices[0].message.content or ""
 
 
-# ============================================================
 # 流式 Provider 适配层
-# ============================================================
 def _stream_ollama(
     model: str,
     messages: list[dict],
@@ -297,18 +293,14 @@ def _stream_openai(
             yield piece
 
 
-# ============================================================
 # 内部统一调度
-# ============================================================
 def _resolve_cfg(stage: str, overrides: dict[str, Any]) -> dict[str, Any]:
     cfg = get_stage_config(stage)
     cfg.update(overrides)
     return cfg
 
 
-# ============================================================
 # 对外入口：非流式
-# ============================================================
 def chat(stage: str, messages: list[dict], **overrides: Any) -> str:
     cfg = _resolve_cfg(stage, overrides)
     provider = cfg["provider"]
@@ -333,9 +325,7 @@ def complete(stage: str, prompt: str, **overrides: Any) -> str:
     return chat(stage, [{"role": "user", "content": prompt}], **overrides)
 
 
-# ============================================================
 # 对外入口：流式
-# ============================================================
 def stream_chat(stage: str, messages: list[dict], **overrides: Any) -> Iterator[str]:
     """返回逐 token 的生成器。调用方 ``for piece in stream_chat(...): ...``。"""
     cfg = _resolve_cfg(stage, overrides)
@@ -361,9 +351,7 @@ def stream_complete(stage: str, prompt: str, **overrides: Any) -> Iterator[str]:
     return stream_chat(stage, [{"role": "user", "content": prompt}], **overrides)
 
 
-# ============================================================
 # 对外入口：预热（warmup）
-# ============================================================
 # 预热探针：只需让请求量级接近真实 prompt（约 300 token）。
 #
 # 关于“为什么预热之后首调还是慢”，实测推翻过三个错误假设，记在

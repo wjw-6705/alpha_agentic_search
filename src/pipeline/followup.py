@@ -63,9 +63,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
-# ============================================================
 #                        配置
-# ============================================================
 # 追问推荐生成模式："prompt"（复用主调用，默认）| "llm"（独立调用）| "off"
 FOLLOWUP_MODE: str = os.getenv("FOLLOWUP_MODE", "prompt").lower()
 
@@ -103,9 +101,7 @@ CLARIFY_MAX_INTER_SIM: float = float(os.getenv("CLARIFY_MAX_INTER_SIM", "0.65"))
 CLARIFY_MIN_PASSAGES: int = int(os.getenv("CLARIFY_MIN_PASSAGES", "4"))
 
 
-# ============================================================
 #             追问推荐：写进 summary prompt 的指令
-# ============================================================
 # 为什么用一个**极其显眼**的分隔符 `###FOLLOWUP###`：
 #   1. 它必须能被 `parse_followups()` 从答案正文里**可靠切出来**，
 #      所以不能用可能自然出现在正文里的记号（如 "---" 或 "相关问题："）；
@@ -137,9 +133,7 @@ def build_followup_prompt() -> str:
     return FOLLOWUP_PROMPT if FOLLOWUP_MODE == "prompt" else ""
 
 
-# ============================================================
 #                      解析与清洗
-# ============================================================
 # 行首的各种装饰：序号（1. / 1、/ (1) ）、项目符号（- * • ）、引号
 _LINE_DECOR_RE = re.compile(r"^\s*(?:[-*•·]+|\(?\d+[\.\)、]|\d+\s*[:：])\s*")
 _QUOTES_RE = re.compile(r'^["\'“”‘’「」『』]+|["\'“”‘’「」『』]+$')
@@ -255,9 +249,7 @@ def parse_followups(answer: str, question: str = "") -> FollowupResult:
     return FollowupResult(body=body, followups=out, raw_count=len(raw_lines))
 
 
-# ============================================================
 #          澄清提问：基于「证据分裂度」的保守判定
-# ============================================================
 @dataclass
 class ClarifyDecision:
     """`should_clarify` 的返回值。
@@ -419,9 +411,7 @@ def should_clarify(
     )
 
 
-# ============================================================
 #            "llm" 模式：独立调用生成追问（可选）
-# ============================================================
 _LLM_FOLLOWUP_TEMPLATE = """根据下面的问答，给出 {n} 个用户可能想继续追问的问题。
 
 原问题：{question}
@@ -477,9 +467,7 @@ def generate_followups_via_llm(
     return out
 
 
-# ============================================================
 #                        渲染
-# ============================================================
 def render_followups_markdown(followups: Sequence[str]) -> str:
     """把追问渲染成 Markdown（Web 前端用）。
 
@@ -503,9 +491,7 @@ def render_followups_cli(followups: Sequence[str]) -> str:
     return "\n".join(lines)
 
 
-# ============================================================
 #                  流式场景的分隔符抑制
-# ============================================================
 class StreamFilter:
     """流式输出时把追问区**挡在用户视野之外**。
 
@@ -601,9 +587,7 @@ class StreamFilter:
         return parse_followups(self.raw(), question)
 
 
-# ============================================================
 #                        自测
-# ============================================================
 if __name__ == "__main__":
     print("=" * 70)
     print("追问解析：正常情况")

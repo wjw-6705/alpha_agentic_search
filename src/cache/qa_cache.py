@@ -115,9 +115,7 @@ try:
 except Exception:
     _redis = None  # type: ignore
 
-# ============================================================
 #   向量后端（D1：全库统一到 FlagEmbedding BGE-M3）
-# ============================================================
 # 直接复用 rag/ 下 vendored 的 BGE-M3 编码器（与 L2/L5 同一向量空间），
 # 这样 L1 的模糊命中和 L2/L5 检索共享同一语义空间，跨层可比。
 from src.rag.wiki_rag import embedder as _bge
@@ -140,9 +138,7 @@ except Exception:
     _hnswlib = None  # type: ignore
 
 
-# ============================================================
 #                         归一化工具
-# ============================================================
 
 _QA_NORM_PUNCT_RE = re.compile(
     r"[\s，。！？；：、,.?!;:\"'“”‘’（）()【】\[\]<>《》「」…—\-_/\\|`~@#$%^&*+=]+"
@@ -158,9 +154,7 @@ def normalize_for_qa(query: str) -> str:
     return q
 
 
-# ============================================================
 #                         缓存主类
-# ============================================================
 
 BACKEND_MEMORY = "memory"
 BACKEND_DISKCACHE = "diskcache"
@@ -246,9 +240,7 @@ class QACache:
         self._mem: dict[str, str] = {}      # L1 内存（最快）；key = [ns::]norm_q
         # L1 内存层的过期时间表：key -> 绝对过期时间戳（time.time() 口径）。
         #
-        # ════════════════════════════════════════════════════════════════
         # 为什么必须单独维护一张表（一个隐蔽但影响很大的正确性问题）
-        # ════════════════════════════════════════════════════════════════
         # `_mem` 只是 `dict[str, str]`，本身不带任何时效信息。若 `get()`
         # 命中 `_mem` 就直接返回，那么 **分级 TTL 在长驻进程内完全失效**：
         #     add(q, a, ttl=6h) → 6 小时后 diskcache 已正确过期，
@@ -334,9 +326,7 @@ class QACache:
         self.strict_entities = bool(strict_entities)
         self.embed_model = embed_model  # 只有在add, reloaded_all时才会触发写入
 
-        # ══════════════════════════════════════════════════════════════════
         # 向量维度基准 `_emb_dim`：用于识别「换了模型后的历史脏缓存」
-        # ══════════════════════════════════════════════════════════════════
         # 为什么基准不能取自配置常量
         #     一个直觉的写法是拿配置维度当基准：
         #       self._expected_dim = int(rag_config.RAG_EMBED_DIM)   # 写死 1024
@@ -548,9 +538,7 @@ class QACache:
             else:
                 self._stats[path][sub] = self._stats[path].get(sub, 0) + 1
 
-    # ============================================================
     #                      向量相似度模糊匹配
-    # ============================================================
     @staticmethod
     def _hash_cache_key(model: str, norm_key: str) -> str:
         """embedding 持久化存储的 key， 使用hash：含模型名，避免换模型脏读。"""
@@ -1054,9 +1042,7 @@ class QACache:
             self._np_dirty = True
             self._ann_dirty = True
 
-    # ============================================================
     #                       异步写 worker
-    # ============================================================
     def _async_worker_loop(self) -> None:
         assert self._async_q is not None
         while True:
@@ -1152,9 +1138,7 @@ class QACache:
                 except Exception as e:
                     self._warn(f"redis 清空失败: {e}")
 
-    # ============================================================
     #                          写接口
-    # ============================================================
     def add(
         self,
         query: str,
@@ -1234,9 +1218,7 @@ class QACache:
             self.clear()
         return self.add_batch(data, ttl=ttl, namespace=namespace)
 
-    # ============================================================
     #                          读接口
-    # ============================================================
     # ---------- L1 内存层的 TTL 管理 ---------- #
     # 从后端回填内存层时使用的保守期限。
     #
@@ -1358,9 +1340,7 @@ class QACache:
     def __contains__(self, query: str) -> bool:
         return self.get(query) is not None
 
-    # ============================================================
     #                          删接口
-    # ============================================================
     def remove(self, query: str, namespace: Optional[str] = None) -> bool:
         key = self._make_key(query, namespace)
         existed = key in self._mem
@@ -1438,9 +1418,7 @@ class QACache:
         else:
             self._sync_clear_all_backends()
 
-    # ============================================================
     #                          元信息
-    # ============================================================
     def list_all(self, full: bool = False) -> dict[str, str]:
         if not full:
             return dict(self._mem)
@@ -1547,9 +1525,7 @@ class QACache:
             f"async={self.async_write}>"
         )
 
-    # ============================================================
     #                     命中统计 / 运维接口
-    # ============================================================
     def stats(self) -> dict[str, Any]:
         """返回命中统计快照，含 hit_rate。"""
         with self._stats_lock:
@@ -1615,9 +1591,7 @@ class QACache:
             return False
 
 
-# ============================================================
 #       便捷函数 —— 后端固定的全局单例 QACache（懒加载）
-# ============================================================
 
 _redis_cache: Optional["QACache"] = None
 _disk_cache: Optional["QACache"] = None

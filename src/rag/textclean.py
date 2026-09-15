@@ -79,9 +79,7 @@ from __future__ import annotations
 import os
 import re
 
-# ============================================================
 #                          开关与阈值
-# ============================================================
 ENABLE_SNIPPET_CLEAN: bool = (
     os.getenv("RAG_ENABLE_SNIPPET_CLEAN", "true").lower() == "true"
 )
@@ -109,9 +107,7 @@ MIN_LEN_TO_CLEAN: int = int(os.getenv("RAG_CLEAN_MIN_LEN", "200"))
 SHORT_LABEL_MAX: int = int(os.getenv("RAG_CLEAN_SHORT_LABEL_MAX", "12"))
 
 
-# ============================================================
 #                        噪声行的判定规则
-# ============================================================
 # ⚠️ 绝大多数规则用 fullmatch（匹配**整行**）而不是 search（匹配子串）。
 # 理由：`TWD 210` 出现在正文句子里（"門票 TWD 210，建議提前預訂"）是
 # 有效信息；只有当整行就是 `TWD 210 起立即預訂` 时才是 CTA 按钮。
