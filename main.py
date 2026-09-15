@@ -57,17 +57,37 @@ def _print_stream(gen) -> str:
     `gen` 现在可能是 `StreamingAnswer`（当 return_result=True）。
     它实现了完整的迭代 + close 协议，所以这里**无需改动**即可兼容；
     来源面板由调用方在迭代结束后读 `gen.result` 渲染。
+
+    ⚠️ `Bot >` 提示符必须等**第一个 token 真的到来**才打印，不能提前。
+    原因是流水线事件（`💬 生成回答 → 首个 token 已到达`、以及答案很短时
+    紧随其后的 `🔖 来源归因` / `📥 归档`）与流式正文抢同一个 stdout：
+    提前打 `Bot > ` 而不换行的话，事件行会插进提示符和正文之间，输出变成
+        Bot >   💬 生成回答 → 首个 token 已到达（TTFT）  ⏱️ 4.5s
+        哥本哈根大学建校于 1479 年…
+    ——正文和提示符被事件行劈开。延后到首 token 到达时再打印，两者就
+    自然分处事件流的前后，无需给 agent 加任何"暂停事件输出"的耦合。
     """
     buf: list[str] = []
-    print("\nBot > ", end="", flush=True)
+    started = False
     try:
         for piece in gen:
+            if not started:
+                started = True
+                print("\nBot > ", end="", flush=True)
             print(piece, end="", flush=True)
             buf.append(piece)
     except KeyboardInterrupt:
         print("\n[stream] Ctrl-C 被打断")
         gen.close()
-    print("\n")
+    if not started:
+        # 一个 token 都没产出（异常/空答案）：仍要给出提示符，
+        # 否则用户看不到任何"轮到 Bot 了"的信号。
+        print("\nBot > ", end="", flush=True)
+    else:
+        # 正文结束立刻换行，别让后续事件（🔖 来源归因 / 📥 归档，
+        # 它们在流耗尽之后才发出）接在答案末尾同一行上。
+        print(flush=True)
+    print()
     return "".join(buf)
 
 
@@ -191,7 +211,17 @@ def _print_followups(result) -> None:
 # CLI 交互
 # --------------------------------------------------------------------------- #
 def run_cli() -> None:
-    is_stream = False
+    # 默认流式。依据：answer 阶段的耗时**几乎全在等第一个字**（TTFT），
+    # 实测 TTFT 占 answer 的 86~93%，解码只占 1.6~1.8s。非流式让用户
+    # 白等完整生成，流式则一拿到首字就开始打字机输出 ——
+    # 同一条 query 实测 TTFT 7.1s / 总 11.4s，感知延迟直接砍掉 38%。
+    #
+    # 两条路径**功能对等**，切默认值不丢东西：追问区剥离（StreamFilter
+    # 的滞后输出）、memory.add_user/add_assistant、_archive_traced 写
+    # L1/L3，流式分支都做了。
+    #
+    # 想要一次性输出（如把终端输出重定向到文件）用 `:stream off`。
+    is_stream = True
     save_on_interrupt = True
 
     print(_banner(is_stream, save_on_interrupt))

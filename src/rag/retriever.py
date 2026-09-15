@@ -63,6 +63,7 @@ class LayeredRetriever:
         enable_l5: bool = True,
         strategy: Optional[str] = None,
         fusion_top_k: int = rag_config.FUSION_TOP_K,
+        l3_index_dir: Optional[str] = None,
     ):
         # 统一 Embedder（BGE-M3）：L3 历史层直接使用；L2/L5 各自内部持有
         # wiki_rag 的 BGE-M3，不依赖这个实例。
@@ -77,7 +78,18 @@ class LayeredRetriever:
         # L2（内部自带 BGE-M3 编码器，无需外部 embedder）
         self.l2 = L2CommonsenseLayer() if enable_l2 else None
         # L3（使用统一 embedder）
-        self.l3 = L3HistoryLayer(self.embedder) if enable_l3 else None
+        # l3_index_dir 允许把历史库指到别处。这不是给生产用的，而是评测
+        # 必需的：三臂对照要求每个 arm 有**独立且干净**的历史库，否则
+        # 前一个 arm 的答案会经 L3 喂给后一个 arm。以前的做法是干脆
+        # enable_l3=False，代价是**评测跑的配置和生产不同** —— L3 相关的
+        # 缺陷在评测里永远看不见（例：L3 归档的 title 就是 query 原文，
+        # 实词覆盖率恒为 1.0，会让 L4 联网兜底对已归档的题永久失效；
+        # 这个缺陷靠现有评测一条都测不出来）。
+        # 给每臂一个独立临时目录，就能既保持对照独立、又让 L3 真的在跑。
+        self.l3 = (
+            L3HistoryLayer(self.embedder, index_dir=l3_index_dir)
+            if enable_l3 else None
+        )
         # L5（内部自带 KG 检索 + BGE-M3，无需外部 embedder）
         self.l5 = L5KGLayer() if enable_l5 else None
         # L4

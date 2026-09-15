@@ -2942,6 +2942,122 @@ class TestLocationSingleFlight:
         assert cp._loc_inflight is None
 
 
+class TestCliStreamDefault:
+    """CLI 默认走流式，且流式输出不被事件行劈开。
+
+    为什么默认流式：answer 的耗时几乎全在等第一个字 —— 实测 TTFT 占
+    answer 的 86~93%，解码只有 1.6~1.8s。非流式让用户白等完整生成。
+    两条路径功能对等（追问剥离 / memory / 归档流式分支都做了）。
+    """
+
+    def test_cli_defaults_to_stream(self):
+        import re as _re
+        import pathlib
+        src = pathlib.Path("main.py").read_text(encoding="utf-8")
+        m = _re.search(r"def run_cli\(\).*?is_stream\s*=\s*(True|False)",
+                       src, _re.S)
+        assert m, "main.py 里找不到 run_cli 的 is_stream 初值"
+        assert m.group(1) == "True", (
+            "CLI 默认应为流式。TTFT 占 answer 86~93%，非流式等于让用户"
+            "白等完整生成。需要一次性输出时用 `:stream off`。"
+        )
+
+    def test_prompt_printed_only_after_first_token(self):
+        """`Bot >` 必须等首个 token 才打印，否则会被事件行劈开。
+
+        这是真实踩到的排版 bug：流水线事件（`💬 生成回答`、`📥 归档`）
+        与流式正文抢同一个 stdout。提前打 `Bot > ` 且不换行的话，输出会变成
+            Bot >   💬 生成回答 → 首个 token 已到达（TTFT）  ⏱️ 4.5s
+            哥本哈根大学建校于 1479 年…
+        —— 提示符和正文被事件行劈开。
+
+        这里直接调用 `_print_stream`，在 yield 第一个 token **之前**
+        模拟一条事件行，断言事件不会插进 `Bot >` 和正文之间。
+        """
+        import io
+        import contextlib as _ctx
+        import main as _main
+
+        def _gen():
+            # 模拟 agent：先发事件行，再吐正文
+            print("  💬 生成回答 → 首个 token 已到达（TTFT）  ⏱️ 1.2s")
+            yield "答案"
+            yield "正文"
+
+        buf = io.StringIO()
+        with _ctx.redirect_stdout(buf):
+            out = _main._print_stream(_gen())
+
+        assert out == "答案正文"
+        text = buf.getvalue()
+        # 关键断言：`Bot > ` 之后紧跟的必须是正文，中间不能夹事件行
+        idx = text.index("Bot > ")
+        after = text[idx + len("Bot > "):]
+        assert after.startswith("答案"), (
+            f"`Bot >` 与正文之间被插入了其他内容：{after[:60]!r}。"
+            "提示符必须延后到首个 token 到达时才打印。"
+        )
+
+    def test_body_ends_with_newline(self):
+        """正文结束要换行，否则后续事件行会接在答案末尾同一行。"""
+        import io
+        import contextlib as _ctx
+        import main as _main
+
+        def _gen():
+            yield "好的，再见！"
+
+        buf = io.StringIO()
+        with _ctx.redirect_stdout(buf):
+            _main._print_stream(_gen())
+        text = buf.getvalue()
+        assert text.endswith("\n\n"), (
+            f"流式正文后缺少换行：{text[-20:]!r}。"
+            "归档/来源归因事件在流耗尽后才发出，不换行就会粘在答案末尾。"
+        )
+
+
+class TestEvalHasProductionArm:
+    """评测必须能跑「与生产一致」的配置，否则测的是另一个系统。
+
+    历史问题：所有评测都用 `enable_l3=False`（防 arm 间污染，这个担心
+    本身是对的），副作用是 **L3 相关缺陷在评测里永远不可见**。已经踩过：
+    L3 归档的 title 就是 query 原文 → 实词覆盖率恒为 1.0 → 一题只要被
+    归档过，L4 联网兜底就对它永久失效（哪怕归档的答案是错的）。
+    这个缺陷靠现有评测一条都测不出来，只能靠手写实验发现。
+    """
+
+    def test_retriever_accepts_l3_index_dir(self):
+        """LayeredRetriever 要支持注入 L3 目录（每臂隔离的前提）。"""
+        import inspect
+        from src.rag.retriever import LayeredRetriever
+        sig = inspect.signature(LayeredRetriever.__init__)
+        assert "l3_index_dir" in sig.parameters, (
+            "LayeredRetriever 缺少 l3_index_dir 参数 —— 评测无法给每个 arm "
+            "独立的历史库，开 L3 就必然造成 arm 之间互相污染。"
+        )
+
+    def test_eval_exposes_l3_flag_and_archives(self):
+        import re as _re
+        import pathlib
+        src = pathlib.Path("evals/run_multihop_eval.py").read_text(
+            encoding="utf-8")
+        assert '"--l3"' in src, "评测缺少 --l3 开关（生产配置臂）"
+        assert "l3_index_dir=str(d)" in src, (
+            "每个 arm 必须用独立的 L3 目录，否则前一臂的答案会喂给后一臂。"
+        )
+        # 必须有**真实调用点**，不能只有定义。
+        # 子串匹配在这里不够：`def _archive_to_l3_UNUSED(` 也含这个子串，
+        # 于是"定义还在但没人调"的退化会被放过（实测这个弱断言漏抓过）。
+        assert _re.search(r"^\s+_archive_to_l3\(", src, _re.M), (
+            "找不到 _archive_to_l3(...) 的调用点 —— 只是把 L3 打开但从不写入，"
+            "历史库永远是空的，等于没开，靠归档才能暴露的缺陷依旧测不出来。"
+        )
+        assert _re.search(r"^def _archive_to_l3\(", src, _re.M), (
+            "_archive_to_l3 的定义不见了（或被改名）。"
+        )
+
+
 class TestSummaryThinkingDisabled:
     """summary 阶段必须关掉思维链 —— 它是 answer 延迟的绝大部分来源。
 

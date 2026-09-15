@@ -27,11 +27,13 @@ suggest3 : loop agent。planner 判断证据够不够并给出下一跳 query，
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import random
 import re
 import statistics
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -178,6 +180,50 @@ ARMS = {"baseline": arm_baseline, "suggest1": arm_suggest1,
         "suggest3": arm_suggest3}
 
 
+def _make_retriever(arm: str, l3_root: Path | None) -> LayeredRetriever:
+    """为一个 arm 建 retriever。
+
+    l3_root 为 None → 关掉 L3（历史默认行为）。
+    l3_root 不为 None → “生产配置臂”：开 L3，但每个 arm 用**独立目录**。
+
+    为什么要有这个模式：之前所有评测都跑 enable_l3=False（防 arm 之间
+    互相污染，这个担心是对的），但副作用是**评测跑的配置与生产不同**：
+    凡是与 L3 相关的行为，评测一条都看不见。已经撞上过一次：
+      * L3 归档的 title 就是 query 原文 → 实词覆盖率恒为 1.0；
+      * term_coverage 取单篇最大值 → 一条 L3 就能把判据拉满；
+      * 于是一题只要被归档过，L4 联网兜底就对它永久失效（哪怕归档的
+        答案是错的）。
+    这个缺陷只能靠手写实验发现，因为评测里 L3 根本没开。
+
+    用“每臂独立目录”而不是“共用目录 + 臂间清空”：
+      * 完全避开并发/残留的竞争，也不依赖清空逻辑写得对；
+      * 天然不碰用户真实的 L3 库（rag_config.L3_HISTORY_INDEX_DIR）。
+    """
+    if l3_root is None:
+        return LayeredRetriever(qa_cache=None, enable_l3=False)
+    d = l3_root / arm
+    d.mkdir(parents=True, exist_ok=True)
+    return LayeredRetriever(qa_cache=None, enable_l3=True,
+                            l3_index_dir=str(d))
+
+
+def _archive_to_l3(r: LayeredRetriever, question: str, answer: str) -> None:
+    """把本题的答案写进该 arm 自己的 L3。
+
+    必须真的写：不写的话 L3 永远是空的，“开了 L3”就只是句空话，
+    那些靠归档才能暴露的缺陷（循环论证）依旧测不出来。
+
+    同步写而不走 IncrementalWorker：评测需要“下一题开始前已经写完”的
+    确定性，异步队列会让结果取决于刷盘时机（同一份代码跑两次可能不同）。
+    """
+    if r.l3 is None or not answer:
+        return
+    try:
+        r.l3.add(question, answer)
+    except Exception as e:
+        print(f"      [l3] 归档失败（不影响本题判分）: {type(e).__name__}: {e}")
+
+
 def main() -> int:
     global LLM_TIMEOUT
     ap = argparse.ArgumentParser()
@@ -191,6 +237,13 @@ def main() -> int:
                     help="单次 LLM 调用墙钟上限（秒）")
     ap.add_argument("--max-tokens", type=int, default=600,
                     help="summary 输出上限（仅评测用，控制单题耗时）")
+    ap.add_argument("--l3", action="store_true",
+                    help="生产配置臂：开 L3 历史层并归档每题答案（每臂独立目录）。"
+                         "默认关闭 —— 但那意味着评测配置与生产不一致，"
+                         "L3 相关缺陷在评测里不可见")
+    ap.add_argument("--l3-dir", default="",
+                    help="--l3 时存放各臂独立历史库的根目录；"
+                         "缺省用临时目录（跑完自动删）")
     args = ap.parse_args()
 
     LLM_TIMEOUT = args.llm_timeout
@@ -217,44 +270,76 @@ def main() -> int:
         rnd.shuffle(b)
         cases += b[:args.limit]
 
-    # 关掉 L1/L3 读取：否则前一个 arm 的答案会经缓存/历史喂给后一个 arm，
-    # 三臂就不再是独立对照（实测 L1 命中会直接 0ms 白拿上一 arm 的答案）。
-    r = LayeredRetriever(qa_cache=None, enable_l3=False)
     print(f"[eval] {len(cases)} 题 | arms={args.arms} | MAX_HOP={MAX_HOP}")
-    print("[eval] 已禁用 L1/L3（避免 arm 之间通过缓存互相污染）")
-    r.warmup(verbose=False)
 
     arm_names = [a for a in args.arms.split(",") if a in ARMS]
-    rows: list[dict] = []
 
-    for n, c in enumerate(cases, 1):
-        print(f"\n{'='*88}\n[{n}/{len(cases)}] {c.cid} (L{c.level}) "
-              f"{c.question[:70]}…\n  gold: {c.answer}")
-        for a in arm_names:
-            t0 = time.perf_counter()
-            try:
-                text, meta = ARMS[a](r, c.question)
-            except Exception as e:
-                # 超时单独标记：它不是"答错"，而是"没算出来"。
-                # 把两者混在一起会让准确率失真。
-                kind = "⏱ 超时" if isinstance(e, TimeoutError) else "💥"
-                print(f"  {a:<9} {kind} {type(e).__name__}: {str(e)[:60]}")
+    # 每臂一个 retriever。
+    # 不开 L3 时仍然共用一个实例 —— L2/L5 索引动辑 GB 级，每臂各加载一份
+    # 会直接爆内存；且不开 L3/L1 时本没有可写状态，共用是安全的。
+    stack = contextlib.ExitStack()
+    l3_root: Path | None = None
+    if args.l3:
+        if args.l3_dir:
+            l3_root = Path(args.l3_dir)
+            l3_root.mkdir(parents=True, exist_ok=True)
+        else:
+            l3_root = Path(stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="eval_l3_")))
+        print(f"[eval] 生产配置臂：L3 已开启，每臂独立历史库于 {l3_root}")
+        print("[eval] 每题答完会同步归档到该臂自己的 L3（与生产行为一致）")
+    else:
+        print("[eval] 已禁用 L1/L3（避免 arm 之间通过缓存互相污染）；"
+              "如需与生产一致请加 --l3")
+
+    with stack:
+        if l3_root is None:
+            shared = LayeredRetriever(qa_cache=None, enable_l3=False)
+            shared.warmup(verbose=False)
+            retrievers = {a: shared for a in arm_names}
+        else:
+            retrievers = {}
+            for a in arm_names:
+                retrievers[a] = _make_retriever(a, l3_root)
+            # 只预热一次：L2/L5 的重型索引在进程内是共享的（各层类自带
+            # 进程级缓存），逗个预热只是白花时间。
+            next(iter(retrievers.values())).warmup(verbose=False)
+
+        rows: list[dict] = []
+        for n, c in enumerate(cases, 1):
+            print(f"\n{'='*88}\n[{n}/{len(cases)}] {c.cid} (L{c.level}) "
+                  f"{c.question[:70]}…\n  gold: {c.answer}")
+            for a in arm_names:
+                r = retrievers[a]
+                t0 = time.perf_counter()
+                try:
+                    text, meta = ARMS[a](r, c.question)
+                except Exception as e:
+                    # 超时单独标记：它不是"答错"，而是"没算出来"。
+                    # 把两者混在一起会让准确率失真。
+                    kind = "⏱ 超时" if isinstance(e, TimeoutError) else "💥"
+                    print(f"  {a:<9} {kind} {type(e).__name__}: {str(e)[:60]}")
+                    rows.append({"cid": c.cid, "src": c.source,
+                                 "level": c.level, "arm": a, "ok": False,
+                                 "ms": 0.0,
+                                 "timeout": isinstance(e, TimeoutError),
+                                 "err": str(e)[:200]})
+                    continue
+                dt = (time.perf_counter() - t0) * 1000
+                ok = judge(text, c.answer)
                 rows.append({"cid": c.cid, "src": c.source, "level": c.level,
-                             "arm": a, "ok": False, "ms": 0.0,
-                             "timeout": isinstance(e, TimeoutError),
-                             "err": str(e)[:200]})
-                continue
-            dt = (time.perf_counter() - t0) * 1000
-            ok = judge(text, c.answer)
-            rows.append({"cid": c.cid, "src": c.source, "level": c.level,
-                         "arm": a, "ok": ok, "ms": dt,
-                         "hops": meta["hops"], "llm": meta["llm_calls"],
-                         "cov": meta["cov"], "subs": meta["subs"],
-                         "answer": text[:400]})
-            extra = f" subs={meta['subs'][:2]}" if meta["subs"] else ""
-            print(f"  {a:<9} {'✅' if ok else '❌'}  {dt:7.0f}ms  "
-                  f"cov={meta['cov']:.2f} hops={meta['hops']} "
-                  f"llm={meta['llm_calls']}{extra}")
+                             "arm": a, "ok": ok, "ms": dt,
+                             "hops": meta["hops"], "llm": meta["llm_calls"],
+                             "cov": meta["cov"], "subs": meta["subs"],
+                             "answer": text[:400]})
+                extra = f" subs={meta['subs'][:2]}" if meta["subs"] else ""
+                print(f"  {a:<9} {'✅' if ok else '❌'}  {dt:7.0f}ms  "
+                      f"cov={meta['cov']:.2f} hops={meta['hops']} "
+                      f"llm={meta['llm_calls']}{extra}")
+                # 归档放在判分**之后**：本题的成绩不受自己影响，
+                # 但后续题会看到它 —— 这就是生产里的真实时序。
+                if l3_root is not None:
+                    _archive_to_l3(r, c.question, text)
 
     outp = Path(args.out)
     outp.parent.mkdir(parents=True, exist_ok=True)
