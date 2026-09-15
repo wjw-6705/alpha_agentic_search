@@ -33,16 +33,6 @@ OLLAMA_HOST: str = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 OLLAMA_KEEP_ALIVE: str = os.getenv("LLM_KEEP_ALIVE", "-1")
 
 # 单次 LLM 请求的超时上限（秒）。这不是调优参数，是**故障隔离**参数。
-#
-# 实测 summary 阶段曾单次卡 444s（长题干 + 6 段网页证据）。此前两个
-# provider 都没传 timeout，而 openai SDK 默认 600s、ollama 不限 —— 交互式
-# 问答的可接受上限是十几秒量级，10 分钟才失败的请求在用户放弃前根本不会
-# 触发，等于没有超时。
-#
-# 定值依据：LLM 延迟由**输出**长度主导，与输入长度几乎无关
-#     prompt≈200 字 → 3.8s ｜ ≈2000 字 → 1.9s ｜ ≈6000 字 → 1.7s
-# 正常回答 3~30s、联网证据多时可到 60s，取 90s 留约 3 倍余量。
-# 流式逐 token 返回、首字很快且卡死风险低，故另设更宽的上限。
 LLM_TIMEOUT_SEC: float = float(os.getenv("LLM_TIMEOUT_SEC", "90"))
 LLM_STREAM_TIMEOUT_SEC: float = float(os.getenv("LLM_STREAM_TIMEOUT_SEC", "180"))
 
@@ -59,14 +49,6 @@ TOKENVERSE_BASE_URL: str = os.getenv("TOKENVERSE_BASE_URL", "https://tokenverse.
 TOKENVERSE_API_KEY_ENV: str = "TOKENVERSE_API_KEY"
 
 # ⚠️ 不要把这两个名字“简化”成 deepseek-v4-pro / deepseek-v4-flash。
-# 同一网关、同一把 key 并发实测：
-#     deepseek-v4-pro          0/5 成功  ← 502 no available maas nodes
-#     deepseek-v4-flash        404      ← Model not found or offline
-#     deepseek-v4-pro-0813     5/5 成功  avg 1.5s
-#     deepseek-v4-flash-0731   5/5 成功  avg 1.1s
-# 不带日期的别名要么不存在（404），要么没挂后端节点（502）。502 特别阴：
-# 看着像临时故障，实为恒久（连打 5 次全挂），误用会表现为“rewriter 总是
-# 静默回退到规则改写”这种难查的降级。
 TOKENVERSE_MODEL_PRO: str = os.getenv("TOKENVERSE_MODEL_PRO", "deepseek-v4-pro-0813")
 TOKENVERSE_MODEL_FLASH: str = os.getenv("TOKENVERSE_MODEL_FLASH", "deepseek-v4-flash-0731")
 
@@ -115,42 +97,6 @@ STAGES: dict[str, dict[str, Any]] = {
         # 关掉思维链。与 router/rewriter 的 {"think": False} 是同一个意图，
         # 只是远端网关用 `extra_body.thinking` 表达（`think` 是 ollama 私有
         # 字段，会被 llm_client 的黑名单剔除，对远端无效）。
-        #
-        # 为什么该关：deepseek-v4-pro 是推理模型，**推理 token 占输出的
-        # 89~91%**（实测 76tok 里 69 是推理），而用户可见答案只有 7~15tok。
-        # summary 干的是"从证据里摘出答案"，不是解数学题，这段思维链几乎
-        # 是纯开销 —— 它全部落在 TTFT 里，而 TTFT 占 answer 的 86~93%。
-        #
-        # 标定数据（40 次调用 × 2 组，20 题含多跳/算术/冲突辨析/拒答）：
-        #     基线              正确 40/40  中位 3.11s  p90 9.90s  推理tok 70
-        #     thinking=disabled 正确 40/40  中位 1.68s  p90 3.34s  推理tok  0
-        # 中位快 1.85 倍、p90 快 2.96 倍，**正确率零损失**。
-        #
-        # 为什么关掉推理却不掉分：模型把推导写进了可见答案
-        # （"1911 − 1867 = 44"、"360 ÷ 90 = 4"）。思维链没有消失，只是从
-        # 隐藏 token 变成用户能看到的步骤 —— 对 RAG 场景反而更可核查。
-        #
-        # 另测过的两个档位（同 20 题全对，但提速有限，故不采用）：
-        #     reasoning_effort=minimal  中位 1.91s  推理tok 40
-        #     reasoning_effort=low      中位 2.34s  推理tok 31
-        #
-        # 关于换成 TOKENVERSE_MODEL_FLASH：**测过，不换**。
-        # 60 题 BCZ 配对 A/B（两臂都关推理，只换模型）：
-        #     pro    10/60 = 16.7%   中位 9449ms  p90 13515ms
-        #     flash   8/60 = 13.3%   中位 8898ms  p90 12055ms
-        #     不一致对仅 2 个，且**方向全部不利于 flash**（pro 独对 2、
-        #     flash 独对 0）；McNemar p=0.50 —— 这是"样本量不足以检验"，
-        #     不是"已证明等价"。
-        # 收益也小：中位只快 838ms（9.4%），远低于纯 LLM 探针上的 17~25%
-        # （管线里 answer 只占一部分，模型提速被摊薄了）。
-        # 差异的性质比数字更清楚 —— 看 pro 独对的两题（证据都不足，
-        # cov 0.30/0.35）：
-        #     BCZ-085 pro 用参数知识补出"伍佰=吴俊霖"，flash 直接弃答
-        #     BCZ-148 pro 答对"稻城亚丁"，flash 答错到日本
-        # 即 pro 的优势在**证据不足时的参数知识兜底**，而这恰是本数据集
-        # 最常见的情形（cov 中位仅 ~0.2）。弃答率 pro 55% > flash 47%，
-        # 也印证 flash 更敢答、但敢答的那部分答错了。
-        # 结论：省 0.8s 换"证据不足时更容易答错"，不划算。
         "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
     },
 }
