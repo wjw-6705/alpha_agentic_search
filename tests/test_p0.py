@@ -2942,6 +2942,52 @@ class TestLocationSingleFlight:
         assert cp._loc_inflight is None
 
 
+class TestOverrideStageDeepMergesExtra:
+    """`override_stage` 对 `extra` 必须深合并，否则会静默抹掉既有配置。
+
+    实测故障：评测跑 `override_stage("summary", extra={"max_tokens": 600})`
+    限制输出长度，浅 update 把整个 extra 换掉，连带抹除了
+    `{"extra_body": {"thinking": {"type": "disabled"}}}`。推理模式恢复后，
+    600 token 全被思维链吃光：
+
+        max_tokens=600 保留推理    finish=length  推理600tok  正文  0字
+        max_tokens=600 + 关推理    finish=stop    推理  0tok  正文510字
+
+    后果是整轮评测 59/60 空答案、准确率 0%，且日志里**没有任何异常或
+    超时** —— 看起来就像"模型答不出来"，极易被误读为模型能力问题。
+    """
+
+    def test_extra_is_deep_merged(self):
+        from src.configs.models_config import (
+            STAGES, get_stage_config, override_stage,
+        )
+        before = dict(STAGES["summary"].get("extra") or {})
+        try:
+            override_stage("summary", extra={"max_tokens": 600})
+            after = get_stage_config("summary")["extra"]
+            assert after.get("max_tokens") == 600, "新字段没生效"
+            for k, v in before.items():
+                assert after.get(k) == v, (
+                    f"override_stage 抹掉了原有的 extra['{k}'] —— 深合并失效。"
+                    "评测限制 max_tokens 时会连带关掉思维链的配置，"
+                    "导致推理吃光预算、正文 0 字、整轮准确率 0%。"
+                )
+        finally:
+            STAGES["summary"]["extra"] = before
+
+    def test_non_extra_fields_still_replaced(self):
+        """只有 extra 深合并；标量字段仍应整体替换。"""
+        from src.configs.models_config import (
+            STAGES, get_stage_config, override_stage,
+        )
+        before = STAGES["summary"].get("temperature")
+        try:
+            override_stage("summary", temperature=0.1)
+            assert get_stage_config("summary")["temperature"] == 0.1
+        finally:
+            STAGES["summary"]["temperature"] = before
+
+
 class TestCliStreamDefault:
     """CLI 默认走流式，且流式输出不被事件行劈开。
 

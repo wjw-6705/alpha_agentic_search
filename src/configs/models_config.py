@@ -151,10 +151,34 @@ def get_stage_config(stage: str) -> dict[str, Any]:
 
 
 def override_stage(stage: str, **kwargs: Any) -> None:
-    """运行期临时覆盖某个 stage 的字段（一般用于调试/单测）。"""
+    """运行期临时覆盖某个 stage 的字段（一般用于调试/单测）。
+
+    ⚠️ `extra` 做**深合并**，不能整体替换。这是实测踩出来的坑，
+    症状极具欺骗性：
+
+        override_stage("summary", extra={"max_tokens": 600})   # 评测想限长
+        → 浅 update 把整个 extra 换掉，配置里的
+          {"extra_body": {"thinking": {"type": "disabled"}}} 被静默抹除
+        → 推理模式恢复 → 600 token 全被思维链吃光
+        → finish_reason="length"、推理 600 tok、**正文 0 字**
+
+    实测复现（3902 字 prompt，6 段证据 + BCZ 长题干）：
+        max_tokens=600 保留推理    finish=length  推理600  正文  0字 ❌
+        max_tokens=600 + 关推理    finish=stop    推理  0  正文510字 ✅
+    后果是整轮评测 59/60 空答案、准确率 0%，而日志里既无异常也无超时 ——
+    看起来就像"模型答不出来"，极易被误读成模型能力问题。
+
+    深合并只针对 `extra`：其余字段（model/temperature/provider…）都是
+    标量，整体替换才是调用方想要的语义。
+    """
     if stage not in STAGES:
         STAGES[stage] = {}
-    STAGES[stage].update(kwargs)
+    kw = dict(kwargs)
+    if "extra" in kw:
+        merged = dict(STAGES[stage].get("extra") or {})
+        merged.update(kw.pop("extra") or {})
+        STAGES[stage]["extra"] = merged
+    STAGES[stage].update(kw)
 
 
 def list_stages() -> list[str]:
