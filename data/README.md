@@ -15,6 +15,28 @@
 
 ---
 
+## 预置索引包（免离线构建）
+
+L2/L5 的离线构建要下载 Wikipedia dump 与 Wikidata truthy dump，全流程数十小时。
+已构建好的索引打包发布在 Hugging Face：
+
+**<https://huggingface.co/datasets/benchen4395/alpha_agentic_search_ragdata>**
+
+```bash
+pip install -U "huggingface_hub[cli]"
+hf download benchen4395/alpha_agentic_search_ragdata \
+    alpha_agentic_search_data.zip --repo-type dataset --local-dir .
+
+# 包内自带 data/ 顶层目录 → 必须在**项目根**解压（不是在 data/ 里）
+unzip alpha_agentic_search_data.zip -d /path/to/alpha_agentic_search/
+```
+
+压缩包 5.9 GB，解压后 14.4 GB（解压期间峰值约 20 GB）。
+内含 `rag_data/`（L2 索引 + L5 KG + L3 归档）、`qa_cache/`、`search_cache/` 三者。
+详细清单与注意事项见根目录 [`README.md`](../README.md) §1.3。
+
+---
+
 ## 目录结构
 
 ```

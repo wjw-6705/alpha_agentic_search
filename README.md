@@ -38,6 +38,7 @@ The demo of benbot (AAS) in local Macbook.
 
 - [核心特性](#核心特性)
 - [1. 快速开始](#1-快速开始)
+  - [1.3 预置索引数据（开箱即用）](#13-预置索引数据开箱即用可选)
 - [2. 系统架构](#2-系统架构)
 - [3. 配置入口](#3-配置入口)
 - [4. 分层记忆 RAG 栈](#4-分层记忆-rag-栈)
@@ -47,7 +48,6 @@ The demo of benbot (AAS) in local Macbook.
 - [8. 扩展点](#8-扩展点)
 - [9. 测试](#9-测试)
 - [10. 路线图](#10-路线图)
-- [附：从 loop_agent 分支回植的修复](#附从-loop_agent-分支回植的修复)
 - [11. License](#11-license)
 
 ---
@@ -97,9 +97,71 @@ python main_web.py --port 7860       # Gradio Web 图形界面
 
 > **关于离线索引**：RAG 的 L2（Wikipedia）/ L5（知识图谱）需要离线构建才会真正召回；
 > **未构建索引时这两层自然返回空，系统仍可正常用 L1/L3/L4 工作**。
-> 索引构建见 [`src/rag/README.md`](src/rag/README.md) §3.3。
+> 不想自己跑几十小时的离线构建，可直接下载预置索引包 —— 见下方 §1.3。
+> 从零构建见 [`src/rag/README.md`](src/rag/README.md) §3.3。
 
-### 1.3 CLI 命令
+### 1.3 预置索引数据（开箱即用，可选）
+
+L2/L5 的离线构建要下载 Wikipedia dump 与 Wikidata truthy dump（原始文件几十 GB），
+全流程跑完需要数十小时。为方便直接体验完整的 5 层检索，我们把**构建好的索引**
+打包发布在 Hugging Face：
+
+**<https://huggingface.co/datasets/benchen4395/alpha_agentic_search_ragdata>**
+
+```bash
+# 方式一：huggingface-hub（推荐，断点续传）
+pip install -U "huggingface_hub[cli]"
+hf download benchen4395/alpha_agentic_search_ragdata \
+    alpha_agentic_search_data.zip --repo-type dataset --local-dir .
+
+# 方式二：curl（-C - 支持断点续传）
+curl -L -C - -o alpha_agentic_search_data.zip \
+  https://huggingface.co/datasets/benchen4395/alpha_agentic_search_ragdata/resolve/main/alpha_agentic_search_data.zip
+
+# 解压：压缩包内自带 data/ 顶层目录，故在**项目根**解压即可
+unzip alpha_agentic_search_data.zip -d /path/to/alpha_agentic_search/
+```
+
+> ⚠️ **解压位置**：包内路径形如 `data/rag_data/...`，所以要在**项目根**解压，
+> 而不是在 `data/` 里 —— 否则会套成 `data/data/rag_data/`，各层全部读不到。
+> 解压后应能看到 `data/rag_data/wikidata_zh_kg.db`。
+
+**体积**（下载前请确认磁盘空间）：
+
+| | 大小 |
+|---|---|
+| 压缩包 | **5.9 GB** |
+| 解压后 | **14.4 GB** |
+| 解压期间峰值占用 | 约 **20 GB**（压缩包与解压产物并存） |
+
+**包内容**：
+
+```
+data/
+├── rag_data/                          14.3 GB
+│   ├── wikidata_zh_kg.db              10.7 GB   L5 知识图谱（SQLite，约 1038 万实体）
+│   ├── wiki_zh_emb_hnsw.faiss          2.6 GB   L2 Wikipedia 向量索引（BGE-M3 + HNSW）
+│   ├── wiki_zh_chunks.jsonl            842 MB   L2 chunk 正文（与索引逐行对齐）
+│   ├── l3_history/                     153 MB   L3 历史归档（可删，删了从零积累）
+│   ├── wikidata_zh_kg_hot_emb.npy       12 MB   L5 热门实体 description 向量
+│   └── wiki_zh_kg_hot_qids.txt          27 KB   与 hot_emb 逐行对齐的 QID
+├── qa_cache/                           475 KB   L1 预热问答（正文 + 向量 + 原始 query）
+└── search_cache/                        98 KB   联网搜索结果缓存
+```
+
+三点说明：
+
+- **BGE-M3 模型本身不在包内**，首次运行时由 `FlagEmbedding` 自动下载（约 2.3 GB）。
+- **`l3_history/` 是我本人跑测试攒下的归档**，仅作演示。介意的话删掉即可 ——
+  L3 会在你每次成功提问后重新积累，这正是"越用越强"的那一层。
+- 包内**不含** `wiki_zh_kg_hot.faiss`。它是离线脚本 11 的产物，但检索期
+  `linker.py` 只读 `.npy` + `.txt` 两个文件、并不读这个索引。
+  已实测：把该文件移走后 L5 仍能正常召回，所以包是**运行期完整**的。
+
+> 完全不下载也能用：此时 L2/L5 返回空，系统走 L1 + L3 + L4（实时联网），
+> 功能完整，只是少了本地常识与结构化事实两路召回。
+
+### 1.4 CLI 命令
 
 | 命令 | 作用 |
 |---|---|
@@ -109,7 +171,7 @@ python main_web.py --port 7860       # Gradio Web 图形界面
 | `:save-interrupt on\|off` | 流式中途打断时，已收到部分是否入库 |
 | `exit` | 退出 |
 
-### 1.4 作为库调用
+### 1.5 作为库调用
 
 ```python
 from src.core.agent import AgenticSearchAgent
@@ -686,6 +748,7 @@ alpha_agentic_search/
 │   └── slim_l3_metadata.py   精简 L3 元数据
 │
 └── data/                 ★ 所有本地落盘数据统一收纳于此（详见 data/README.md）
+    │                     预置索引包下载地址见 §1.3
     ├── rag_data/             RAG 知识库：L2 Wiki 索引 / L5 KG / L3 历史归档（已 gitignore）
     ├── qa_cache/             L1 Q&A 缓存（diskcache）★ 被 git 追踪，自带一批预热问答
     │   ├── cache.db              问答正文
@@ -825,45 +888,6 @@ python -m pytest tests/test_p2.py -k "StreamFilter"             # 流式分隔�
 - [ ] **L3 老化**：给历史归档加 TTL 或 LFU，防止越攒越乱
 - [ ] **Citation Binder**：span 级蕴含校验（当前已做编号有效性校验）
 - [ ] **澄清提问上线**：`src/pipeline/followup.should_clarify()` 已实现（基于证据分裂度而非歧义词表），默认关闭，待日志观测精度后开启
-
----
-
-## 附：从 loop_agent 分支回植的修复
-
-`loop_agent` 是一个多跳 loop agent 的实验分支。它领先 main 四十余个 commit，
-但其中绝大多数是为多跳编排服务的（`agent_loop` / `knowledge` / `verifier`），
-对 main 这套**单轮**框架没有意义。
-
-把这两类改动混为一谈是有害的：如果把共享检索层的缺陷修复算成 loop 的功劳，
-就会得出「多跳有效」的错误结论，并在一个错误前提上继续加复杂度。
-因此每次回植都要逐条过**三条判据**（缺一不可）：
-
-| # | 判据 | 为什么必须 |
-|---|---|---|
-| ① | 缺陷位于**共享**代码路径，而非 loop 编排层 | 只有共享路径上的改动才会作用于单轮框架 |
-| ② | 在**不带 loop** 的单轮场景下确有改善 | 落在共享层不代表有效，要有可复现的证据 |
-| ③ | 延迟**不显著**上升 | 否则是拿延迟换准确率，属于取舍而非纯修复 |
-
-### 已回植
-
-| 修复 | 位置 | 判据 ② 的证据 | 判据 ③ |
-|---|---|---|---|
-| **证据预算公平配额** | `src/pipeline/evidence.py` | 构造场景可判定：6 段 × 800 字 / 总预算 3000，覆盖 3/6 → 5/6 | 纯算术，总预算一字未增，零延迟 |
-| **清洗兜底测试用错指标** | `src/rag/textclean.py`<br>`tests/test_p2.py` | 该用例在 main 上**长期失败**（1791/8420）；根因是断言用了 `fell_back` 而非 `over_aggressive` | 仅新增一个观测字段，不进主链路 |
-
-两项都配了回归测试，且都做过**变异验证** —— 把实现改回旧行为，新测试确实失败，
-以此证明测试不是"恒真"的摆设。
-
-### 已评估但**未**回植
-
-记录被否决的候选与否决理由，和记录被采纳的同样重要 —— 否则下次还会有人重新提一遍：
-
-| 候选 | 否决判据 | 说明 |
-|---|---|---|
-| **接入阿里云 IQS 搜索** | ② | 依赖付费 API key，未配置时该 provider 直接返回 `[]`。对没有 key 的 main 用户是**零效果**，无法证明判据② |
-| **L4 抓取整页正文 + 窗口裁剪** | ③ | main 没有 `L4_FETCH_PAGE` 这条路径。实测同一批 25 题，带整页抓取的检索层 0.52s/题 → 3.96s/题，**约 8 倍延迟**，属于取舍而非纯修复 |
-| **`_query_keywords` 中英文分别定最小词长** | ① | 机制本身是对的（main 的统一 `len>=3` 规则会把「蒂姆」「库克」「中国」这类最有定位能力的中文实词全滤掉），但它在 main 上**没有任何调用点** —— 唯一的调用方是上一行那个未回植的整页抓取分支。回植进来只是死代码 |
-| **`low_evidence` 提示词改写** | ② | 与「提高弃答倾向」同源。在 GAIA 116 题 × 4 轮的实测中，这类改动把 baseline 本已答对的题改成「无法确定」，净效应为负，不满足判据② |
 
 ---
 

@@ -38,6 +38,7 @@ The demo of benbot (AAS) in local Macbook.
 
 - [Key Features](#key-features)
 - [1. Quick Start](#1-quick-start)
+  - [1.3 Prebuilt Index Data (ready to use)](#13-prebuilt-index-data-ready-to-use-optional)
 - [2. Architecture](#2-architecture)
 - [3. Configuration Entry Points](#3-configuration-entry-points)
 - [4. Layered Memory RAG Stack](#4-layered-memory-rag-stack)
@@ -96,9 +97,76 @@ On startup it prints the model currently bound to each stage.
 
 > **About offline indexes**: RAG's L2 (Wikipedia) and L5 (knowledge graph) only return results
 > after they have been built offline. **Without them these two layers simply return empty and the
-> system still works fine on L1/L3/L4.** See [`src/rag/README.md`](src/rag/README.md) §3.3.
+> system still works fine on L1/L3/L4.**
+> Don't want to spend tens of hours on the offline build? Download the prebuilt indexes — see §1.3.
+> For building from scratch, see [`src/rag/README.md`](src/rag/README.md) §3.3.
 
-### 1.3 CLI Commands
+### 1.3 Prebuilt Index Data (ready to use, optional)
+
+Building L2/L5 offline requires downloading the Wikipedia dump and the Wikidata truthy dump
+(tens of GB of raw files) and takes tens of hours end to end. To let you experience the full
+5-layer retrieval stack directly, the **prebuilt indexes** are published on Hugging Face:
+
+**<https://huggingface.co/datasets/benchen4395/alpha_agentic_search_ragdata>**
+
+```bash
+# Option 1: huggingface-hub (recommended, supports resuming)
+pip install -U "huggingface_hub[cli]"
+hf download benchen4395/alpha_agentic_search_ragdata \
+    alpha_agentic_search_data.zip --repo-type dataset --local-dir .
+
+# Option 2: curl (-C - resumes an interrupted download)
+curl -L -C - -o alpha_agentic_search_data.zip \
+  https://huggingface.co/datasets/benchen4395/alpha_agentic_search_ragdata/resolve/main/alpha_agentic_search_data.zip
+
+# Unzip: the archive already contains a top-level data/ directory,
+# so extract it at the **project root**
+unzip alpha_agentic_search_data.zip -d /path/to/alpha_agentic_search/
+```
+
+> ⚠️ **Where to extract**: paths inside the archive look like `data/rag_data/...`, so extract at the
+> **project root**, *not* inside `data/` — otherwise you end up with `data/data/rag_data/` and no
+> layer can find anything. After extraction you should see `data/rag_data/wikidata_zh_kg.db`.
+
+**Size** (check your free disk space first):
+
+| | Size |
+|---|---|
+| Archive | **5.9 GB** |
+| Extracted | **14.4 GB** |
+| Peak during extraction | ~**20 GB** (archive and output coexist) |
+
+**Contents**:
+
+```
+data/
+├── rag_data/                          14.3 GB
+│   ├── wikidata_zh_kg.db              10.7 GB   L5 knowledge graph (SQLite, ~10.38M entities)
+│   ├── wiki_zh_emb_hnsw.faiss          2.6 GB   L2 Wikipedia vector index (BGE-M3 + HNSW)
+│   ├── wiki_zh_chunks.jsonl            842 MB   L2 chunk bodies (line-aligned with the index)
+│   ├── l3_history/                     153 MB   L3 history archive (safe to delete)
+│   ├── wikidata_zh_kg_hot_emb.npy       12 MB   L5 hot-entity description vectors
+│   └── wiki_zh_kg_hot_qids.txt          27 KB   QIDs line-aligned with hot_emb
+├── qa_cache/                           475 KB   L1 warm Q&A (bodies + vectors + original queries)
+└── search_cache/                        98 KB   Web search result cache
+```
+
+Three notes:
+
+- **BGE-M3 itself is not in the archive**; `FlagEmbedding` downloads it automatically on first
+  run (~2.3 GB).
+- **`l3_history/` is my own archive accumulated while testing**, included only as a demo.
+  Delete it if you'd rather not have it — L3 rebuilds itself from your own successful answers,
+  which is exactly the "gets better with use" layer.
+- The archive **does not include** `wiki_zh_kg_hot.faiss`. It is an artifact of offline script 11,
+  but at retrieval time `linker.py` reads only the `.npy` and `.txt` files and never opens that
+  index. Verified by moving the file away: L5 still retrieves normally, so the archive is
+  **complete for runtime purposes**.
+
+> You can also skip the download entirely: L2/L5 then return empty and the system runs on
+> L1 + L3 + L4 (live web) — fully functional, just without local commonsense and structured facts.
+
+### 1.4 CLI Commands
 
 | Command | Effect |
 |---|---|
@@ -108,7 +176,7 @@ On startup it prints the model currently bound to each stage.
 | `:save-interrupt on\|off` | Whether a partially received answer is stored when streaming is interrupted |
 | `exit` | Quit |
 
-### 1.4 Use as a Library
+### 1.5 Use as a Library
 
 ```python
 from src.core.agent import AgenticSearchAgent
@@ -652,6 +720,7 @@ alpha_agentic_search/
 │   └── slim_l3_metadata.py   Slim down L3 metadata
 │
 └── data/                 ★ All local on-disk data (see data/README.md)
+    │                     Prebuilt index download: see §1.3
     ├── rag_data/             RAG knowledge bases: L2 wiki index / L5 KG / L3 archive (gitignored)
     ├── qa_cache/             L1 Q&A cache (diskcache) ★ tracked by git, ships with warm entries
     │   ├── cache.db              Q&A bodies
