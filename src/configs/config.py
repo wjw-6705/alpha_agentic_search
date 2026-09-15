@@ -38,6 +38,42 @@ TAVILY_API_KEY: str = os.getenv("TAVILY_API_KEY", "")
 # Serper.dev: https://serper.dev （免费 2500 次）
 SERPER_API_KEY: str = os.getenv("SERPER_API_KEY", "")
 
+# 阿里云 IQS（UnifiedSearch）: https://help.aliyun.com/zh/document_detail/2883041.html
+# 开通后在控制台取 API Key，`export IQS_API_KEY=...`
+IQS_API_KEY: str = os.getenv("IQS_API_KEY", "")
+IQS_ENDPOINT: str = os.getenv(
+    "IQS_ENDPOINT", "https://cloud-iqs.aliyuncs.com/search/unified")
+
+# 引擎类型。四挡：Generic（标准，10 条）/ GenericAdvanced（增强，约 50 条，收费）
+# / LiteAdvanced（极速语义版，1~50 条）/ Deep（深度，支持复杂 query，时延高）。
+#
+# 取 LiteAdvanced 的理由：本项目 L4 有硬预算（rag_config.L4_TIMEOUT_SEC），
+# 选型的第一约束是**时延可控**。Deep 官方明确标注"时延较高"，会顶破 L4 预算，
+# 反而回到之前"超预算放弃联网"的老问题上；Generic 只有 10 条且不做语义检索。
+IQS_ENGINE_TYPE: str = os.getenv("IQS_ENGINE_TYPE", "LiteAdvanced")
+
+# 是否让 IQS 直接返回网页正文（mainText，最长 3000 字符，官方称召回率 >98%）。
+#
+# ⚠️ 这是接入 IQS 最有价值的一点，别关掉。
+# 本项目原有链路是**两段串行**：先 web_search 拿 snippet，再由
+# `rag/fetcher.py` 逐个 URL 抓正文抽取（L4_FETCH_TIMEOUT）。而 BCZ 评测已
+# 证明「每跳只拿到 snippet」是准确率上不去的直接原因（见 rag/config.py 里
+# L4_FETCH_PAGE 那段注释）。IQS 在**同一次请求**里就把正文带回来了，
+# 等于把"搜索 + 抓取"两跳合并成一跳 —— 既省掉整个抓取阶段的延迟，
+# 又不受目标站点反爬/超时的影响。
+IQS_RETURN_MAIN_TEXT: bool = os.getenv(
+    "IQS_MAIN_TEXT", "true").lower() not in ("0", "false", "no")
+
+# 单次请求超时（秒）。官方示例 searchTime 约 0.5~1s，给 12s 已很宽松；
+# 这个值必须显著小于 rag_config.L4_TIMEOUT_SEC，否则 IQS 一慢
+# 就会把整个 L4 预算吃光，让后面的 provider 连试的机会都没有。
+IQS_TIMEOUT: float = float(os.getenv("IQS_TIMEOUT", "12"))
+
+# query 长度上限。官方限制 1~500 字符（超出直接报错），且文档明确建议
+# "尽可能限制在 30 字符以内"。这里只做**硬上限**截断保证请求合法，
+# 不强行截到 30 —— 截太狠会丢掉长题干里的关键约束条件。
+IQS_MAX_QUERY_CHARS: int = int(os.getenv("IQS_MAX_QUERY_CHARS", "500"))
+
 
 # ============== 代理 ==============
 # 当 web_search(use_proxy=True) 时使用此代理

@@ -40,6 +40,7 @@ AND submittedDate:[202608040000 TO 202608100000]` → 命中 3 篇，精确可�
 from __future__ import annotations
 
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
@@ -67,6 +68,23 @@ _STOPWORDS = {
 }
 
 _MAX_RESULTS_CAP = 50      # arXiv 单次建议不超过这个量级，也够工具场景用了
+
+# 单次 HTTP 请求超时（秒）。
+_HTTP_TIMEOUT = 8
+
+# 整个 search_arxiv 调用的**总**时限（秒）。
+#
+# 【为什么必须有这一层】
+# 检索阶梯最多 3 级，每级又会在 _http.request 里重试 3 次，
+# 两者是**相乘**的关系：
+#     3 级 × 3 次 × 20s = 180s
+# 实测（MOPD 单词查询，阶梯退化成 1 级）已经花了 64.7s ——
+# 而它处在用户请求的关键路径上，这么久之后还是一句"工具失败、
+# 降级检索"。工具比直接搜索还慢，那这个工具就是负收益的。
+#
+# 12s 的依据：arXiv 正常响应在 1~3s，12s 足够跑完一两级阶梯；
+# 超过它基本意味着服务端限流或网络异常，继续等的期望收益极低。
+_TOTAL_BUDGET = 12.0
 
 
 def _normalize(query: str) -> str:
@@ -250,8 +268,13 @@ def search_arxiv(
         raise ValueError("query 清洗后为空（仅含保留字符）")
 
     last_error: ToolHTTPError | None = None
+    deadline = time.monotonic() + _TOTAL_BUDGET
 
     for search_query in candidates:
+        if time.monotonic() >= deadline:
+            # 阶梯还没走完但预算已穿 —— 停在这里，把剩下的时间
+            # 留给降级后的通用检索通路。
+            break
         try:
             xml_text = get_text(
                 _API,
@@ -261,8 +284,9 @@ def search_arxiv(
                     "sortOrder": "descending",
                     "max_results": max_results,
                 },
-                timeout=20,
+                timeout=_HTTP_TIMEOUT,
                 label="arXiv",
+                deadline=deadline,
             )
         except ToolHTTPError as e:
             # 记下来继续试下一级：某一级可能因语法/长度被拒，

@@ -48,6 +48,11 @@ _DEFAULT_TIMEOUT = 12
 _MAX_ATTEMPTS = 3          # 首次 + 2 次重试
 _BACKOFF_BASE = 0.4        # 0.4s → 0.8s，最坏附加 ~1.2s
 
+# 服务端 Retry-After 超过这个秒数就直接放弃。
+# 限流配额通常按分钟/小时计，等下去远超用户能接受的前台延迟，
+# 降级到通用检索通路（十几秒内有结果）反而更划算。
+_MAX_RETRY_AFTER = 3.0
+
 
 class ToolHTTPError(Exception):
     """工具层 HTTP 调用失败。
@@ -89,6 +94,31 @@ def _should_retry(status: int, body: str = "") -> bool:
     return False
 
 
+def _retry_after(resp) -> float | None:
+    """解析 429/503 的 Retry-After 头（秒数或 HTTP-date）。
+
+    为什么必须读它：429 的语义是"你超配额了"，服务端明确告诉了你
+    **还要等多久**。无视它、按自己的 0.4s→0.8s 退避去撞，只会连撞
+    三次全是 429 —— 既拿不到结果，又白白花掉几十秒。
+    """
+    raw = (resp.headers.get("Retry-After") or "").strip()
+    if not raw:
+        return None
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        from datetime import datetime, timezone
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max((dt - datetime.now(timezone.utc)).total_seconds(), 0.0)
+    except Exception:
+        return None
+
+
 def request(
     url: str,
     *,
@@ -97,21 +127,36 @@ def request(
     timeout: int = _DEFAULT_TIMEOUT,
     attempts: int = _MAX_ATTEMPTS,
     label: str = "",
+    deadline: Optional[float] = None,
 ) -> requests.Response:
-    """带退避重试的 GET，返回 2xx 的 Response；始终失败则抛 ToolHTTPError。"""
+    """带退避重试的 GET，返回 2xx 的 Response；始终失败则抛 ToolHTTPError。
+
+    `deadline`：可选的**绝对时间戳**（`time.monotonic()` 基准）。超过它
+    就不再发起新尝试。没有这个约束时，「attempts × timeout」是会累乘的 ——
+    调用方以为"最多等 timeout 秒"，实际最坏要等 attempts 倍。
+    """
     name = label or url
     hdrs = {"User-Agent": _UA, **(headers or {})}
     last_err: str = "unknown"
 
     for i in range(max(attempts, 1)):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ToolHTTPError(f"{name} 请求失败（超出总时限）: {last_err}")
+
+        # 单次超时不能超过剩余预算，否则最后一次尝试会捅破 deadline
+        eff_timeout = timeout
+        if deadline is not None:
+            eff_timeout = max(min(timeout, deadline - time.monotonic()), 1)
+
         try:
             resp = requests.get(
                 url, params=params, headers=hdrs,
-                timeout=timeout, proxies=_proxies(),
+                timeout=eff_timeout, proxies=_proxies(),
             )
         except Exception as e:
             # 网络层异常（超时/连接重置/DNS）——典型的可重试故障
             last_err = f"{type(e).__name__}: {e}"
+            wait = None
         else:
             if resp.status_code < 400:
                 return resp
@@ -122,9 +167,20 @@ def request(
                 # 确定性失败（404/400/403，或 wttr.in 的伪 500）
                 # → 不重试，立即上抛
                 raise ToolHTTPError(f"{name} 请求失败（{last_err}）")
+            wait = _retry_after(resp)
+            # 服务端说要等的时间超过我们的退避量级 → 等下去只会拖垮
+            # 前台延迟，不如立刻失败让 agent 降级到通用检索。
+            if wait is not None and wait > _MAX_RETRY_AFTER:
+                raise ToolHTTPError(
+                    f"{name} 请求失败（{last_err}；Retry-After={wait:.0f}s，"
+                    f"超过 {_MAX_RETRY_AFTER}s 上限，不再重试）"
+                )
 
         if i < attempts - 1:
-            time.sleep(_BACKOFF_BASE * (2 ** i))
+            backoff = wait if wait is not None else _BACKOFF_BASE * (2 ** i)
+            if deadline is not None and time.monotonic() + backoff >= deadline:
+                break       # 退避完也没时间再试了，别白等
+            time.sleep(backoff)
 
     raise ToolHTTPError(f"{name} 请求失败（重试 {attempts} 次后仍失败）: {last_err}")
 

@@ -34,10 +34,14 @@ from src.tools import _http
 #                            测试替身
 # ════════════════════════════════════════════════════════════════════════
 class _FakeResponse:
-    def __init__(self, status_code=200, text="", payload=None):
+    def __init__(self, status_code=200, text="", payload=None, headers=None):
         self.status_code = status_code
         self.text = text
         self._payload = payload
+        # 真实的 requests.Response 总是有 headers；缺了它，任何读
+        # Retry-After 的代码路径都会在测试里炸成 AttributeError，
+        # 而线上其实是正常的 —— 那属于测试替身失真造成的假故障。
+        self.headers = headers or {}
 
     def json(self):
         if self._payload is None:
@@ -261,6 +265,73 @@ class TestHTTPRetry:
         fake_http(_FakeResponse(200, text="<html>rate limited</html>", payload=None))
         out = call_tool("get_weather", {"city": "北京"})
         assert out["ok"] is False and out["kind"] == "exec_error"
+
+    def test_429_with_long_retry_after_is_not_retried(self, fake_http):
+        """429 + 长 Retry-After → 立即放弃，不能盲目退避重试。
+
+        429 的语义是"你超配额了"，而配额通常按分钟/小时计。
+        按自己的 0.4s→0.8s 退避去撞，只会连撞三次全是 429：
+        既拿不到结果，又白花掉几十秒。服务端已经用 Retry-After
+        明确告诉了还要等多久，超过上限就该让 agent 降级去检索。
+
+        实测背景：`search_arxiv('MOPD')` 收到
+        `HTTP 429: Rate exceeded`，修复前重试 3 次共耗时 29~65s。
+        """
+        resp = _FakeResponse(429, text="Rate exceeded")
+        resp.headers = {"Retry-After": "60"}
+        fake = fake_http(resp)
+        out = call_tool("search_arxiv", {"query": "MOPD", "days": 0})
+        assert out["ok"] is False
+        assert len(fake.calls) == 1, \
+            f"长 Retry-After 不该重试，实际请求 {len(fake.calls)} 次"
+
+    def test_429_respects_short_retry_after(self, monkeypatch, fake_http):
+        """短 Retry-After → 按服务端指定的时间等，而不是用自己的退避值。"""
+        slept: list[float] = []
+        monkeypatch.setattr(_http.time, "sleep", lambda s: slept.append(s))
+        resp = _FakeResponse(429, text="slow down")
+        resp.headers = {"Retry-After": "2"}
+        fake = fake_http(resp)
+        call_tool("search_arxiv", {"query": "MOPD", "days": 0})
+        assert slept and slept[0] == 2.0, \
+            f"未遵守 Retry-After，实际退避 {slept}"
+
+    def test_total_budget_caps_arxiv_ladder(self, monkeypatch, fake_http):
+        """arXiv 的「阶梯 × 重试」不能相乘式放大延迟。
+
+        检索阶梯最多 3 级，每级又在 _http.request 里重试 3 次 ——
+        两者是**相乘**关系：3 × 3 × 20s = 180s。而它处在用户请求的
+        关键路径上，这么久之后还只是一句"工具失败、降级检索"。
+
+        这里用假时钟验证：无论阶梯几级，总耗时都被 _TOTAL_BUDGET 封顶。
+        """
+        from src.tools import arxiv as arxiv_mod
+
+        clock = {"t": 0.0}
+        monkeypatch.setattr(_http.time, "monotonic", lambda: clock["t"])
+        monkeypatch.setattr(arxiv_mod.time, "monotonic", lambda: clock["t"])
+        monkeypatch.setattr(_http.time, "sleep",
+                            lambda s: clock.__setitem__("t", clock["t"] + s))
+
+        def timeout_after(url, params=None, headers=None, timeout=None, proxies=None):
+            fake.calls.append({"url": url, "params": params or {},
+                               "headers": headers or {}})
+            clock["t"] += (timeout or 8)     # 忠实模拟：超时多少就过去多久
+            raise OSError("read timed out")
+
+        fake = _FakeRequests([])
+        fake.get = timeout_after
+        monkeypatch.setattr(_http, "requests", fake)
+
+        out = call_tool("search_arxiv",
+                        {"query": "on policy distillation", "days": 0})
+        assert out["ok"] is False
+        # 断言用**硬编码常数**而不是 _TOTAL_BUDGET 本身 —— 否则把预算
+        # 调大（即退回出问题的行为）这条断言会跟着放宽，测试变成永真。
+        assert clock["t"] <= 15.0, (
+            f"总耗时 {clock['t']:.1f}s 失控（阶梯×重试相乘）；"
+            f"修复前 3级×3次×20s = 180s"
+        )
 
 
 # ════════════════════════════════════════════════════════════════════════
