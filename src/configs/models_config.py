@@ -90,14 +90,15 @@ STAGES: dict[str, dict[str, Any]] = {
 
     "summary": {
         "provider": "openai",
-        "model": TOKENVERSE_MODEL_PRO,
-        "base_url": TOKENVERSE_BASE_URL,
-        "api_key_env": TOKENVERSE_API_KEY_ENV,
+        "model": "glm-4.6",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4/",
+        "api_key_env": "ZHIPU_API_KEY",
         "temperature": 0.7,
         # 关掉思维链。与 router/rewriter 的 {"think": False} 是同一个意图，
         # 只是远端网关用 `extra_body.thinking` 表达（`think` 是 ollama 私有
         # 字段，会被 llm_client 的黑名单剔除，对远端无效）。
-        "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
+        # "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
+        "extra": {},
     },
 }
 

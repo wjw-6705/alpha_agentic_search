@@ -127,7 +127,7 @@ def main() -> int:
     shutil.rmtree(base / "tests", ignore_errors=True)
     shutil.copytree(REPO / "tests", base / "tests",
                     ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
-    # evals/ 也要带过去：有测试会 import evals.datasets 做误报率上界检查
+    # evals/ 也要带过去：有测试会 import evals.eval_datasets 做误报率上界检查
     shutil.rmtree(base / "evals", ignore_errors=True)
     shutil.copytree(REPO / "evals", base / "evals",
                     ignore=shutil.ignore_patterns("__pycache__", "out"))
