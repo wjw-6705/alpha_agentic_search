@@ -93,7 +93,9 @@ STAGES: dict[str, dict[str, Any]] = {
         "model": "glm-4.6",
         "base_url": "https://open.bigmodel.cn/api/paas/v4/",
         "api_key_env": "ZHIPU_API_KEY",
-        "temperature": 0.7,
+        # 评测对比要求可复现：temperature=0 消除同一证据下答案的随机翻转
+        # （实测 baseline 两次跑分别 10%/30%，噪声淹没方法差异）。
+        "temperature": 0.0,
         # 关掉思维链。与 router/rewriter 的 {"think": False} 是同一个意图，
         # 只是远端网关用 `extra_body.thinking` 表达（`think` 是 ollama 私有
         # 字段，会被 llm_client 的黑名单剔除，对远端无效）。
