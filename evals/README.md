@@ -49,9 +49,31 @@ python evals/run_multihop_eval.py --dataset gaia --limit 20
 python evals/run_multihop_eval.py --dataset bcz  --limit 20
 python evals/run_multihop_eval.py --dataset both --limit 20 \
     --arms baseline,suggest1,suggest3 --out /tmp/eval_both.json
+python evals/run_multihop_eval.py --dataset gaia --limit 30 \
+    --arms baseline,suggest3 --judge both \
+    --out evals/out/gaia30_final_vs_legacy.json
 ```
 
 `--seed` 固定抽样（默认 42），三个 arm 跑的是同一批题。
+
+## 判分协议
+
+默认 `--judge final`：评测侧会在 summary prompt 后追加一条输出协议，要求
+模型第一行输出 `FINAL_ANSWER: <short answer>`，然后只对这一行做短答案
+判分。解释、引用编号和问题复述都不参与判分。这样测的是“最终给出的答案
+是否正确”，而不是“回答中是否出现过标准答案”。
+
+可用口径：
+
+| 参数 | 行为 |
+|---|---|
+| `--judge final` | 默认；只判 `FINAL_ANSWER`，多项答案允许顺序变化 |
+| `--judge legacy` | 旧的全文宽松包含判分，用于复现历史实验 |
+| `--judge both` | 同时记录 legacy 与 final；主指标 `ok` 使用 final |
+
+逐题 JSON 会额外记录 `format_ok`、`final_answer`、`final_exact_ok`、
+`final_set_ok` 和 `legacy_ok`。迁移到新口径时先用 `both` 跑一个子集，检查
+`format_ok` 比例和 legacy 虚高幅度；格式有效率达到 95% 以上再跑全量更稳。
 
 ## 读结果时注意
 
@@ -71,7 +93,5 @@ python evals/run_multihop_eval.py --dataset both --limit 20 \
    题号）。如果修好数 ≈ 弄坏数，那 loop 的收益就是噪声，不值得付延迟。
 2. **耗时的 P90 / 最差值**，不是中位数 —— loop 的代价集中在长尾。
 
-判分口径是宽松包含匹配（标准答案归一化后出现在模型答案里即算对），
-因为 summary 模型输出的是带引用的自然语言段落而非短答案。纯数字答案
-额外做边界检查，避免 gold=`41` 被 `2041年` 误判为对。这个口径偏**宽松**，
-即它会高估所有 arm，但对三个 arm 是一致的，不影响相对比较。
+旧的 legacy 判分是宽松包含匹配，用于历史结果对照。它可能把“正文提到过
+标准答案、但最终结论是 UNKNOWN”的题判对，因此不适合作为新实验的主指标。
