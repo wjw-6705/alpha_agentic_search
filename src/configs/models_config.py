@@ -99,8 +99,8 @@ STAGES: dict[str, dict[str, Any]] = {
         # 关掉思维链。与 router/rewriter 的 {"think": False} 是同一个意图，
         # 只是远端网关用 `extra_body.thinking` 表达（`think` 是 ollama 私有
         # 字段，会被 llm_client 的黑名单剔除，对远端无效）。
-        # "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
-        "extra": {},
+        "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
+        # "extra": {},
     },
 }
 
