@@ -75,6 +75,33 @@ IQS_TIMEOUT: float = float(os.getenv("IQS_TIMEOUT", "12"))
 IQS_MAX_QUERY_CHARS: int = int(os.getenv("IQS_MAX_QUERY_CHARS", "500"))
 
 
+# ============== DeepSeek Search API ==============
+# 文档：https://api-docs.deepseek.com/guides/search
+# 与模型 API 共用同一把 key，默认回退读取 DEEPSEEK_API_KEY；
+# 需要分开计量/限额时再单独配 DEEPSEEK_SEARCH_API_KEY。
+#
+# 和 IQS 同属「搜索 + 正文一步到位」的通道：need_content=True 时每条结果
+# 自带整页正文，下游 rag/fetcher.py 无需再逐 URL 抓取。
+DEEPSEEK_SEARCH_API_KEY: str = os.getenv(
+    "DEEPSEEK_SEARCH_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
+DEEPSEEK_SEARCH_ENDPOINT: str = os.getenv(
+    "DEEPSEEK_SEARCH_ENDPOINT", "https://api.deepseek.com/v1/tools/search")
+
+# 官方限制 query 1~128 字符（超出直接 400），比 IQS(500)/Tavily(1500)
+# 都严，必须单独截断；沿用别家的长度上限会让整条 provider 静默失败。
+DEEPSEEK_SEARCH_MAX_QUERY_CHARS: int = int(
+    os.getenv("DEEPSEEK_SEARCH_MAX_QUERY_CHARS", "128"))
+
+# 单次超时必须留在 L4 预算（rag_config.L4_TIMEOUT_SEC = 8s）以内，
+# 否则 DeepSeek 一慢就会把整个 L4 预算吃光，让后面的 provider 没机会试。
+DEEPSEEK_SEARCH_TIMEOUT: float = float(os.getenv("DEEPSEEK_SEARCH_TIMEOUT", "8"))
+
+# 是否返回页面正文（content 字段）。这是接入 DeepSeek Search 的主要价值，
+# 关掉就和普通 snippet 通道没区别了。
+DEEPSEEK_SEARCH_NEED_CONTENT: bool = os.getenv(
+    "DEEPSEEK_SEARCH_NEED_CONTENT", "true").lower() not in ("0", "false", "no")
+
+
 # ============== 代理 ==============
 # 当 web_search(use_proxy=True) 时使用此代理
 # 例如："socks5://127.0.0.1:1080" 或 "http://127.0.0.1:7890"

@@ -88,8 +88,9 @@ export TOKENVERSE_API_KEY="xxx"
 # export DEEPSEEK_API_KEY="sk-xxx"
 
 # 4) L4 联网搜索（可选，全部不配时 L4 返回空，系统仍可用 L1/L2/L3/L5）
-#    链路 IQS → Tavily → Serper → DDG → Bing，配哪个就用哪个，详见 §5.8
+#    链路 IQS → DeepSeek → Tavily → Serper → DDG → Bing，配哪个就用哪个，详见 §5.8
 export IQS_API_KEY="xxx"        # 推荐：一次请求直接带回正文，无需二次抓取
+export DEEPSEEK_SEARCH_API_KEY="sk-xxx"  # DeepSeek 官方 Search API；不设则回退 DEEPSEEK_API_KEY
 export TAVILY_API_KEY="tvly-xxx"
 export SERPER_API_KEY="xxx"     # DDG 无需 key，作为最后兜底
 ```
@@ -323,7 +324,7 @@ from src.configs.prompts import PROMPTS, render
 | **L1** | QA Cache | diskcache / redis（`src/cache/qa_cache.py`） | 命中即写 | 高频问答，毫秒级 |
 | **L2** | Commonsense | FAISS + **Wikipedia dump** | 离线批处理 | 教科书常识 |
 | **L3** | History | FAISS（增量） | **每次成功回答异步写** | 用户偏好 / 复用推理 |
-| **L4** | Web | 实时联网（`src/search/searcher.py`，IQS → Tavily → Serper → DDG → Bing） | 实时 | 时事、时间敏感 |
+| **L4** | Web | 实时联网（`src/search/searcher.py`，IQS → DeepSeek → Tavily → Serper → DDG → Bing） | 实时 | 时事、时间敏感 |
 | **L5** | Knowledge Graph | SQLite + **Wikidata truthy** | 离线批处理 | 结构化事实，支持多跳 |
 
 统一编码（BGE-M3）、离线索引构建、各层参数速查等细节，见 **[`src/rag/README.md`](src/rag/README.md)**。
@@ -699,7 +700,7 @@ L4 的 snippet 并不是干净正文。实测 Tavily 结果中位数 1339 字，
 L4 联网不依赖单一搜索引擎，而是一条**按「正文完整度 × 稳定性」排序**的降级链：
 
 ```
-IQS → Tavily → Serper → DDG → DDG(短 query) → Bing
+IQS → DeepSeek → Tavily → Serper → DDG → DDG(短 query) → Bing
 ```
 
 任一通道返回非空即停止，全部失败才返回空。结果统一进 diskcache。
@@ -713,6 +714,12 @@ IQS → Tavily → Serper → DDG → DDG(短 query) → Bing
 |---|---|---|---|
 | IQS | **0.4 s** | 5 | **2828 字** |
 | Tavily + fetcher | 数秒 | 5 | 需二次抓取 |
+
+**为什么 DeepSeek 放在第 2 位**：[DeepSeek Search API](https://api-docs.deepseek.com/guides/search)
+同样支持 `need_content` 一次请求返回正文，与 IQS 是同一类通道；它和模型 API
+共用一把 key，计费只算「HTTP 200 且 results 非空」的请求（0.75 美元/千次）。
+⚠️ 官方 query 上限只有 **128 字符**，超过直接 400，因此代码里单独截断，
+不能复用 IQS 的 500 字上限。
 
 **为什么 DDG 从第 2 位降到第 4 位**：DDG 免登录、无需 key，所以最初被放在靠前位置。
 但它同时也是**最慢、最不稳定**的一路 —— 无鉴权意味着按 IP 限流，实测未命中缓存时
@@ -750,6 +757,11 @@ export IQS_API_KEY="xxx"          # 不设置则该通道直接跳过，链路�
 | `IQS_RETURN_MAIN_TEXT` | `true` | 关掉就退化成普通 snippet 通道，失去唯一优势 |
 | `IQS_TIMEOUT` | `12` | 单次请求超时（秒） |
 | `IQS_MAX_QUERY_CHARS` | `500` | query 截断长度 |
+| `DEEPSEEK_SEARCH_API_KEY` | `$DEEPSEEK_API_KEY` | 为空时跳过该通道；默认复用模型 key |
+| `DEEPSEEK_SEARCH_ENDPOINT` | `https://api.deepseek.com/v1/tools/search` | Search 端点 |
+| `DEEPSEEK_SEARCH_NEED_CONTENT` | `true` | 关掉就退化成普通 snippet 通道 |
+| `DEEPSEEK_SEARCH_TIMEOUT` | `8` | 单次超时，须留在 L4 预算内 |
+| `DEEPSEEK_SEARCH_MAX_QUERY_CHARS` | `128` | 官方硬上限，超出直接 400 |
 
 > ⚠️ **`numResults` 必须传字符串**：服务端按字符串解析这个字段，
 > 传 int 会被忽略并静默退回默认条数 —— 不报错，只是结果数对不上。
@@ -823,7 +835,7 @@ alpha_agentic_search/
 │   │   └── followup.py           ★ 追问推荐 + 流式分隔符抑制（澄清提问为预留特性）
 │   │
 │   ├── search/               ── 联网检索 ──
-│   │   └── searcher.py           IQS → Tavily → Serper → DDG → Bing 兜底 + 结果缓存
+│   │   └── searcher.py           IQS → DeepSeek → Tavily → Serper → DDG → Bing 兜底 + 结果缓存
 │   │
 │   ├── configs/              ── 配置层（三个入口，改这里就够） ──
 │   │   ├── __init__.py           聚合导出 STAGES / PROMPTS / render / config
