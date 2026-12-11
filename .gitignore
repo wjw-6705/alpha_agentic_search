@@ -74,3 +74,10 @@ data/search_cache/[0-9a-f][0-9a-f]/
 evals/__pycache__/
 evals/data/
 evals/out/
+
+# 本地密钥（绝不入库）
+本地密钥.cmd
+*.local.cmd
+
+# 运行期缓存：不入库（体积随使用增长）
+data/search_cache/*.db

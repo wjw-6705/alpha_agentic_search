@@ -1,0 +1,79 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>Alpha Search · 多跳检索界面线框（效果图 v1）</title>
+<meta name="viewport" content="width=1440"><style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#fff;font-family:"Microsoft YaHei","Segoe UI",sans-serif;color:#1f2937;padding:18px}
+.app{width:1380px;border:1px solid #d7dee8;border-radius:10px;overflow:hidden;background:#f8fafc}
+.top{height:52px;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;padding:0 18px;gap:14px;font-size:15px}
+.top b{font-size:16px;letter-spacing:.5px}
+.top .tag{font-size:12px;background:#1e293b;color:#94a3b8;padding:3px 9px;border-radius:99px}
+.body{display:flex;align-items:stretch}
+.side{width:210px;min-height:600px;background:#fff;border-right:1px solid #e5eaf1;padding:14px 10px}
+.side h4{font-size:12px;color:#94a3b8;font-weight:600;margin:6px 6px 10px}
+.item{font-size:13px;color:#334155;padding:9px 10px;border-radius:7px;margin-bottom:4px}
+.item.on{background:#eef4ff;color:#1d4ed8;font-weight:600}
+.main{flex:1;padding:18px 20px;overflow:hidden}
+.q{background:#e8f0fe;border-radius:10px 10px 10px 3px;padding:11px 14px;font-size:14px;color:#1e3a8a;margin-bottom:14px;display:inline-block}
+.ans{background:#fff;border:1px solid #e5eaf1;border-radius:10px;padding:14px 16px;font-size:13.5px;line-height:1.85;color:#1f2937}
+.ans sup{color:#2563eb;font-weight:700}
+.trace{margin-top:16px}
+.trace h3{font-size:13px;color:#64748b;font-weight:600;margin-bottom:10px;display:flex;align-items:center;gap:8px}
+.step{display:flex;gap:12px;padding:9px 12px;background:#fff;border:1px solid #e5eaf1;border-left:3px solid #93c5fd;border-radius:8px;margin-bottom:7px}
+.step.done{border-left-color:#22c55e}
+.no{width:20px;height:20px;border-radius:50%;background:#dbeafe;color:#1d4ed8;font-size:11px;display:flex;align-items:center;justify-content:center;font-weight:700;flex:none;margin-top:2px}
+.step.done .no{background:#dcfce7;color:#15803d}
+.sq{font-size:12.5px;color:#0f172a;font-weight:600}
+.sm{font-size:11.5px;color:#94a3b8;margin-top:3px}
+.sm b{color:#475569;font-weight:600}
+.conf{width:250px;background:#fff;border:1px solid #e5eaf1;border-radius:9px;padding:9px 10px}
+.conf h5{font-size:11px;color:#64748b;margin-bottom:4px}
+.ev{width:320px;min-height:600px;background:#fff;border-left:1px solid #e5eaf1;padding:14px 12px}
+.ev h4{font-size:12px;color:#94a3b8;margin-bottom:10px}
+.card{border:1px solid #e5eaf1;border-radius:8px;padding:9px 10px;margin-bottom:8px;font-size:11.5px;color:#475569;line-height:1.6}
+.card.hl{border-color:#93c5fd;background:#f5f9ff;box-shadow:0 0 0 2px #dbeafe inset}
+.card .idx{color:#2563eb;font-weight:700;margin-right:4px}
+.card .dom{color:#94a3b8}
+.card .score{float:right;color:#15803d;font-weight:600}
+</style></head><body>
+<div class="app">
+  <div class="top"><b>Alpha Search</b><span class="tag">多跳检索 · 4 跳</span><span class="tag">耗时 10.1s</span><span class="tag">置信度 0.91</span></div>
+  <div class="body">
+    <div class="side">
+      <h4>会话</h4>
+      <div class="item on">诺奖得主所在城市人口</div>
+      <div class="item">Transformer 作者创办的公司</div>
+      <div class="item">2023 年图灵奖得主履历</div>
+      <div class="item">某型号芯片的制程与产地</div>
+    </div>
+    <div class="main">
+      <div class="q">2024 年诺贝尔物理学奖得主所在的大学，其所在城市的人口是多少？</div>
+      <div class="ans">
+        2024 年诺贝尔物理学奖授予 John J. Hopfield 与 Geoffrey E. Hinton<sup>[1]</sup>。Hopfield 长期任职于普林斯顿大学<sup>[2]</sup>，该校位于美国新泽西州普林斯顿市；2020 年人口普查显示该市人口为 30,681 人<sup>[3]</sup>。
+      </div>
+      <div class="trace">
+        <h3>检索轨迹</h3>
+        <div class="step done"><div class="no">1</div><div><div class="sq">2024 诺贝尔物理学奖 得主</div><div class="sm">命中 <b>5</b> 条 · 新增证据 <b>2</b> · 3.1s · 置信度 0.42</div></div></div>
+        <div class="step done"><div class="no">2</div><div><div class="sq">John Hopfield 任职 大学</div><div class="sm">命中 <b>4</b> 条 · 新增证据 <b>3</b> · 2.8s · 置信度 0.61</div></div></div>
+        <div class="step done"><div class="no">3</div><div><div class="sq">Princeton University 所在城市</div><div class="sm">命中 <b>3</b> 条 · 新增证据 <b>2</b> · 2.2s · 置信度 0.78</div></div></div>
+        <div class="step done"><div class="no">4</div><div><div class="sq">Princeton New Jersey 人口 2020</div><div class="sm">命中 <b>4</b> 条 · 新增证据 <b>2</b> · 2.0s · 置信度 0.91 · <b>证据充分，停止</b></div></div></div>
+        <div class="conf">
+          <h5>置信度随跳次变化</h5>
+          <svg width="230" height="52" viewBox="0 0 230 52">
+            <polyline points="10,44 80,32 150,20 220,9" fill="none" stroke="#2563eb" stroke-width="2.2"/>
+            <polyline points="10,44 80,32 150,20 220,9 220,50 10,50" fill="#eff6ff" stroke="none"/>
+            <polyline points="10,44 80,32 150,20 220,9" fill="none" stroke="#2563eb" stroke-width="2.2"/>
+            <circle cx="10" cy="44" r="3" fill="#2563eb"/><circle cx="80" cy="32" r="3" fill="#2563eb"/>
+            <circle cx="150" cy="20" r="3" fill="#2563eb"/><circle cx="220" cy="9" r="3.6" fill="#16a34a"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="ev">
+      <h4>证据与来源（3）</h4>
+      <div class="card hl"><span class="idx">[1]</span><span class="dom">nobelprize.org</span><span class="score">0.96</span><br>2024 年诺贝尔物理学奖授予 John J. Hopfield 与 Geoffrey E. Hinton，以表彰其在人工神经网络方面的奠基性发现。</div>
+      <div class="card"><span class="idx">[2]</span><span class="dom">en.wikipedia.org</span><span class="score">0.88</span><br>John Hopfield — 普林斯顿大学分子生物学与物理学教授，长期在该校从事研究工作。</div>
+      <div class="card"><span class="idx">[3]</span><span class="dom">census.gov</span><span class="score">0.91</span><br>Princeton borough, New Jersey — 2020 年人口普查总人口 30,681 人。</div>
+    </div>
+  </div>
+</div>
+</body></html>

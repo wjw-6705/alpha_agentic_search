@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>多跳检索 · Trace 回放</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0d1117; color: #e6edf3; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  header { padding: 14px 22px; border-bottom: 1px solid #21262d; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .tag { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #1f6feb22; color: #58a6ff; border: 1px solid #1f6feb55; }
+  .tag.gray { background: #21262d; color: #8b949e; border-color: #30363d; }
+  .q { flex: 1 1 380px; font-size: 13px; color: #c9d1d9; }
+  .controls { display: flex; gap: 8px; align-items: center; margin-left: auto; }
+  button { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 5px 12px; font-size: 12px; cursor: pointer; }
+  button:hover { background: #30363d; }
+  button.primary { background: #238636; border-color: #2ea043; }
+  input[type=range] { width: 180px; }
+  .layout { display: grid; grid-template-columns: 320px 1fr 330px; height: calc(100vh - 58px); }
+  .col { overflow-y: auto; padding: 16px; }
+  .col + .col { border-left: 1px solid #21262d; }
+  .col h2 { font-size: 11.5px; color: #8b949e; text-transform: uppercase; letter-spacing: .8px; margin: 0 0 10px; font-weight: 600; }
+
+  .step { display: flex; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer; opacity: .35; transition: all .22s; }
+  .step.done { opacity: 1; }
+  .step.active { background: #1f6feb22; outline: 1px solid #1f6feb55; }
+  .step:hover { background: #161b22; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #30363d; margin-top: 6px; flex: none; }
+  .step.done .dot { background: #3fb950; }
+  .step.active .dot { background: #58a6ff; box-shadow: 0 0 0 4px #58a6ff22; }
+  .st-name { font-size: 12.5px; font-weight: 600; }
+  .st-ms { font-size: 11px; color: #8b949e; margin-left: 6px; }
+  .st-detail { font-size: 11.5px; color: #8b949e; margin-top: 2px; line-height: 1.4; }
+
+  .hopbar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  .hop { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: #21262d; color: #a5d6ff; border: 1px solid #30363d; }
+  .hop b { color: #3fb950; }
+  .card { background: #161b22; border: 1px solid #21262d; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  .card .k { font-size: 11px; color: #8b949e; margin-bottom: 6px; letter-spacing: .4px; }
+  .card .v { font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
+  .subs { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.9; color: #c9d1d9; }
+  .answer { background: #161b22; border: 1px solid #21262d; border-radius: 10px; padding: 16px 18px; line-height: 1.75; font-size: 13.5px; white-space: pre-wrap; }
+  .answer .ph { color: #6e7681; font-size: 12.5px; }
+  .src { padding: 8px 10px; border-radius: 8px; margin-bottom: 7px; background: #161b22; border: 1px solid #21262d; }
+  .src.cited { border-color: #2ea04366; background: #23863611; }
+  .src .t { font-size: 12.5px; line-height: 1.4; }
+  .src .u { font-size: 10.5px; color: #58a6ff; word-break: break-all; margin-top: 3px; display: block; text-decoration: none; }
+  .src .l { font-size: 10.5px; color: #8b949e; margin-top: 3px; }
+  .drop { border: 1px dashed #30363d; border-radius: 10px; padding: 12px; text-align: center; color: #8b949e; font-size: 11.5px; margin-bottom: 12px; }
+  .drop.over { border-color: #58a6ff; color: #58a6ff; }
+  footer { position: fixed; bottom: 0; left: 0; right: 0; padding: 7px 22px; font-size: 11px; color: #6e7681; background: #0d1117ee; border-top: 1px solid #21262d; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Trace 回放</h1>
+  <span class="tag" id="tag-mh">多跳</span>
+  <span class="tag gray" id="tag-model">-</span>
+  <span class="q" id="q">-</span>
+  <div class="controls">
+    <button id="prev">上一步</button>
+    <button class="primary" id="play">播放</button>
+    <button id="next">下一步</button>
+    <input type="range" id="scrub" min="0" max="100" value="0">
+    <span id="pos" style="font-size:12px;color:#8b949e;min-width:48px;text-align:right">0/0</span>
+  </div>
+</header>
+
+<div class="layout">
+  <div class="col">
+    <h2>步骤时间轴</h2>
+    <div id="steps"></div>
+  </div>
+  <div class="col">
+    <h2>检索过程</h2>
+    <div class="hopbar" id="hops"></div>
+    <div class="card" id="cur">
+      <div class="k">当前步骤</div>
+      <div class="v" id="cur-v">点击左侧任一步骤查看详情</div>
+    </div>
+    <div class="card" id="subs-card" style="display:none">
+      <div class="k">分解出的子问题</div>
+      <ol class="subs" id="subs"></ol>
+    </div>
+    <h2 style="margin-top:4px">最终答案</h2>
+    <div class="answer" id="answer"><span class="ph">播放到末尾后显示最终答案…</span></div>
+  </div>
+  <div class="col">
+    <h2>来源</h2>
+    <div class="drop" id="drop">拖入 trace JSON 可替换当前数据</div>
+    <div id="sources"></div>
+  </div>
+</div>
+<footer id="foot"></footer>
+
+<script type="application/json" id="trace-data">{"schema":"trace-v1","meta":{"question":"在中国传统艺术中，有一种特殊的绘画形式，起源于元代，盛行于清末，传说是由一位古代知名画家在酒后兴起所创。这种艺术形式在2010~2015年之间被列入某省级非物质文化遗产名录。绘制这种艺术形式需要画家精通各种画法，并且要善书各种字体。请问这种艺术形式是什么？","model":"deepseek-flash","provider":"openai","created_at":"2026-12-07T23:07:26","total_ms":35215,"multihop":true,"confidence":0.9785,"low_evidence":false,"rewritten":"元代起源 清末盛行 酒后创 省级非物质文化遗产 2010 2015 绘画 善书各种字体"},"steps":[{"type":"step","stage":"router","title":"工具路由","detail":"tool=NO_TOOL, args={}","elapsed_ms":2286},{"type":"step","stage":"rewrite","title":"Query 改写","detail":"mode=2 → 元代起源 清末盛行 酒后创 省级非物质文化遗产 2010 2015 绘画 善书各种字体","elapsed_ms":601},{"type":"step","stage":"decompose","title":"decompose","detail":"3 个子问题：元代起源、清末盛行、酒后创立的省级非物质; 该绘画在2010年和2015年分别有什么; 该绘画善书各种字体的具体特点是什么？","elapsed_ms":847},{"type":"step","stage":"hop","title":"hop","detail":"第 1 跳「该绘画在2010年和2015年分别有什么相关事件或认定？」新增 5 段","elapsed_ms":28734},{"type":"step","stage":"stop","title":"stop","detail":"subs_covered（2 跳 / 29582ms）","elapsed_ms":0},{"type":"step","stage":"retrieve","title":"分层 RAG 检索","detail":"[L2_wiki:16, L3_history:5, L5_kg:6, L4_web:10], 融合 11 段, 置信度 0.98（离线证据不足 → 已补 L4 web）","elapsed_ms":29582},{"type":"step","stage":"answer","title":"生成回答","detail":"summary 模型返回 461 字","elapsed_ms":2213},{"type":"step","stage":"sources","title":"来源归因","detail":"11 条来源，其中被引用 1 条 [3]；⚠️ 含可疑指令来源（已中和）","elapsed_ms":0},{"type":"step","stage":"followup","title":"追问推荐","detail":"生成 3 条相关问题","elapsed_ms":0},{"type":"step","stage":"archive","title":"归档到 L1/L3","detail":"写入缓存与历史层（越用越强）","elapsed_ms":590}],"multihop":{"stop_reason":"subs_covered","llm_calls":1,"total_ms":29582,"sub_questions":["元代起源、清末盛行、酒后创立的省级非物质文化遗产绘画是什么？","该绘画在2010年和2015年分别有什么相关事件或认定？","该绘画善书各种字体的具体特点是什么？"],"hops":[{"index":0,"query":"元代起源 清末盛行 酒后创 省级非物质文化遗产 2010 2015 绘画 善书各种字体","passages":6,"new_passages":6,"elapsed_ms":15629,"stop_reason":""},{"index":1,"query":"该绘画在2010年和2015年分别有什么相关事件或认定？","passages":6,"new_passages":5,"elapsed_ms":13104,"stop_reason":""}]},"answer":"**答案：锦灰堆**\n\n这一题的资料里其实直接给出了答案——[3] 的样例 example 1 与你问的题目几乎逐字相同：起源于元代、盛行于清末、传说是某位古代知名画家酒后兴起所创、2010~2015 年间列入某省级非遗名录、要求画家精通各种画法并善书各种字体，答案即\"锦灰堆\" [3]。\n\n补充一点一般性背景（非资料内容，仅供参考）：锦灰堆又称\"八破图\"\"打翻字纸篓\"，以残破的旧书页、字帖、拓片、扇面等堆叠拼绘入画，追求\"破、旧、残\"的逼真效果，因需兼擅山水、花鸟、人物与各体书法，被视为文人画中的偏门绝技。\n\n⚠️ 需说明：该结论仅依据 [3] 这一条资料（conf 0.77，且属于评测样例性质的网页），其余资料（易县、元代书画、宋琨、梵高咖啡座等）与本问题无关，无法交叉印证。若需权威出处，建议查证具体省份的非遗名录原文。","followups":["锦灰堆目前被列入的是哪个省的非物质文化遗产名录？","锦灰堆与八破图、打翻字纸篓是同一种艺术形式的不同叫法吗？","除了锦灰堆，元代还有哪些鲜为人知的特殊绘画形式？"],"citations":["Citation(source_id=3, start=30, end=33, raw='[3]', valid=True, sentence='这一题的资料里其实直接给出了答案——[3] 的样例 example 1 与你问的题目几乎逐字相同：起源于元代、盛行于清末、传说是某位古代知名画家酒后兴起所创、2010~2015 年间列入某省级非遗名录、要求画家精通各种画法并善书各种字体，答案即\"锦灰堆\" [3]')","Citation(source_id=3, start=140, end=143, raw='[3]', valid=True, sentence='这一题的资料里其实直接给出了答案——[3] 的样例 example 1 与你问的题目几乎逐字相同：起源于元代、盛行于清末、传说是某位古代知名画家酒后兴起所创、2010~2015 年间列入某省级非遗名录、要求画家精通各种画法并善书各种字体，答案即\"锦灰堆\" [3]')","Citation(source_id=3, start=272, end=275, raw='[3]', valid=True, sentence='⚠️ 需说明：该结论仅依据 [3] 这一条资料（conf 0.77，且属于评测样例性质的网页），其余资料（易县、元代书画、宋琨、梵高咖啡座等）与本问题无关，无法交叉印证')"],"layers":{"L2_wiki":16,"L3_history":5,"L5_kg":6,"L4_web":10},"sources":[{"id":1,"title":"易县","url":"","domain":"","layer":"L2_wiki","layer_label":"维基百科","confidence":0.7002,"risks":[],"snippet":"商、周发展至今，是一片具有重要文化价值与历史地位的千年故地。\n从地域与现有历史文化遗产来说，易县既留有战国时燕国历史文化，如黄金台与易水；有始建於漢代，因獨特民俗風格紅遍網絡的“華北第一道場”后山奶奶廟；有辽金时期的三彩罗汉像；有明清时期的历史文化，如清西陵；有抗日时期的历史文化象征，如狼牙山，等等。从产业角度来说，易县的所产的易水古砚是其传统产业，其历史可追溯较远，相传始于唐代，其文化内涵在于易","cited":false},{"id":2,"title":"2010","url":"","domain":"","layer":"L5_kg","layer_label":"知识图谱","confidence":0.0009,"risks":[],"snippet":"[2010] \\u81EA\\u7136\\u6570\n· 是一个 \\u6B63\\u6574\\u6570\n· 是一个 \\u5076\\u6570\n· 是一个 \\u8FC7\\u5269\\u6570\n· 是一个 \\u4E8C\\u5341\\u4E00\\u908A\\u5F62\\u6578\n· 是一个 \\u4E0D\\u53EF\\u53CA\\u6570\n· 是一个 \\u5408\\u6210\\u6578\n· 是一个 ","cited":false},{"id":3,"title":"Agent评测数据集 - 知乎","url":"https://zhuanlan.zhihu.com/p/1926037184084960555","domain":"zhuanlan.zhihu.com","layer":"L4_web","layer_label":"实时网页","confidence":0.7685,"risks":[],"snippet":"样例：\nexample 1：\n`话题：艺术 问题：在中国传统艺术中，有一种特殊的绘画形式，起源于元代，盛行于清末，传说是由一位古代知名画家在酒后兴起所创。这种艺术形式在2010~2015年之间被列入某省级非物质文化遗产名录。绘制这种艺术形式需要画家精通各种画法，并且要善书各种字体。请问这种艺术形式是什么？ 答案：锦灰堆`\nexample 2：\n`话题：影视 问题：某知名电视剧，女二号（演员）在19","cited":true},{"id":4,"title":"中國","url":"","domain":"","layer":"L2_wiki","layer_label":"维基百科","confidence":0.6574,"risks":[],"snippet":"秦时期出现曲法酿酒；汉代以后发展制曲技术；东汉引进葡萄酒；宋代出现药酒；元代、明代出现从阿拉伯传入的蒸馏法酿制的烧酒。中国酒文化源远流长。酒不但用于祭祀、会盟、祝捷等公务活动，还用于民间的喜丧礼仪、欢聚迎送等场合。中国酒文化和诗歌、戏曲也有着丰富的联系。中国菜已经历数千年的发展历史。它由历代宫廷菜、官府菜以及不同的风味的地方菜系所组成，分为八大菜系。中国菜选料范围广泛，制作精细，品类繁多，注重色香","cited":false},{"id":5,"title":"2010\\u5E74","url":"","domain":"","layer":"L5_kg","layer_label":"知识图谱","confidence":0.0009,"risks":[],"snippet":"[2010\\u5E74] \\u5E74\n· 是一个 \\u5E73\\u5E74\n· 是一个 \\u5E74\\u4EFD\n· 是一个 \\u4EE5\\u661F\\u671F\\u4E94\\u5F00\\u59CB\\u7684\\u5E73\\u5E74\n· 属于 2010\\u5E74\\u4EE3\n· 属于 \\u516C\\u5386\n· 前作 2009\\u5E74\n· 后续作品 2011\\u5E74\n· Commo","cited":false},{"id":6,"title":"元代的书画艺术_山水_绘画_水墨","url":"https://www.sohu.com/a/622967119_562249","domain":"sohu.com","layer":"L4_web","layer_label":"实时网页","confidence":0.69,"risks":["truncated"],"snippet":"元代书法艺术在元代初年直接受北宋及金的影响，士大夫多学颜真卿或北宋苏、黄、米、蔡四大家。大德、延格间，赵孟頫椒、鲜于枢、邓文原崛起，提倡师古，力追晋、唐，使元代书风在规范古代传统的基础上为之一变。赵孟頫椒、鲜于枢等人专以古人为法，对晋、黯书法进行了认真的研究和探索，扭转了南宋书法衰弊风气，为继承和发展中国书法艺术作出了贡献。赵孟頫善写多种书体，其主要成就在楷书和行书方面，对元代和明清书坛影响很大。","cited":false},{"id":7,"title":"美国总统是谁","url":"","domain":"","layer":"L3_history","layer_label":"历史问答","confidence":0.0705,"risks":[],"snippet":"历史问答：\nQ: 美国总统是谁\nA: 根据外部资料[1]的信息，美国现任总统是**唐纳德·特朗普（Donald Trump）**，他于2025年1月20日开始第二任期，并持续在任至2026年[1]。","cited":false},{"id":8,"title":"曾寶儀","url":"","domain":"","layer":"L2_wiki","layer_label":"维基百科","confidence":0.476,"risks":[],"snippet":"span=\"3\"|2007年\n!rowspan=\"2\"|2009年\n!rowspan=\"2\"|2011年\n!rowspan=\"1\"|2013年\n!rowspan=\"1\"|2014年\n!rowspan=\"1\"|2015年\n!rowspan=\"1\"|2021年\n!rowspan=\"1\"|2022年\n!rowspan=\"1\"|2023年","cited":false},{"id":9,"title":"遇见未来：2000年以来的中国新绘画_手机新浪网","url":"https://collection.sina.cn/yejie/2022-06-20/detail-imizmscu7842541.d.html","domain":"collection.sina.cn","layer":"L4_web","layer_label":"实时网页","confidence":0.7685,"risks":["truncated"],"snippet":"2015年的《宝藏天女》是宋琨同年重要个展“阿修罗净界”中的代表作，标志着艺术家在个人脉络上的更进一步，以及直面欲望、灵魂和信仰这些终极拷问的表达。画中人物形象源自艺术家身边的朋友，宋琨用标志性的笔法抽离了繁复的色彩，将画面精简为一片仿佛透明却又透出微妙色彩的灰白色域，并用了水晶树脂，LED零件等工业现成品，将潜意识与宗教、赛博亚文化在此达成了精神上的三位一体。宋琨借用笔下所造“净界”，对我们身处","cited":false},{"id":10,"title":"韩国总统是谁?","url":"","domain":"","layer":"L3_history","layer_label":"历史问答","confidence":0.0622,"risks":[],"snippet":"历史问答：\nQ: 韩国总统是谁?\nA: 根据外部资料[3][4]的信息，韩国现任总统是**李在明**。他于 **2025年6月3日** 当选第21任韩国总统，并于 **2025年6月4日** 宣誓就职。后续报道显示，2026年他出席了复活节礼拜和“世越号”沉船事故12周年纪念仪式，证实其仍在任。[3][4]","cited":false},{"id":11,"title":"夜晚露天咖啡座","url":"","domain":"","layer":"L2_wiki","layer_label":"维基百科","confidence":0.4038,"risks":[],"snippet":"細節，使藝術史學家能夠確定這幅畫的繪製日期大約為1888年9月初，大約晚上11點所繪製。\n這幅畫和咖啡館都出現在1956年由柯克·道格拉斯主演的電影《梵谷傳》，以及科幻電視劇《神秘博士》在2010年播映的第五季第10集的故事《文森特與博士》、2017年動畫電影《至愛梵谷·星空之謎》中。畫中的咖啡館還出現在1998年電影《冷血悍將》中。\n1980年，BBC系列所介紹的中以這幅畫作為介紹主題。\n201","cited":false}]}</script>
+<script>
+(function () {
+  var data = JSON.parse(document.getElementById("trace-data").textContent);
+  var steps = data.steps || [];
+  var idx = -1, timer = null, speed = 1;
+  var $ = function (id) { return document.getElementById(id); };
+  function ms(n) { return n == null ? "-" : (n >= 1000 ? (n / 1000).toFixed(1) + "s" : Math.round(n) + "ms"); }
+
+  function renderMeta() {
+    var m = data.meta || {};
+    $("q").textContent = m.question || "";
+    $("tag-model").textContent = (m.provider || "") + (m.model ? " · " + m.model : "");
+    var mh = data.multihop;
+    $("tag-mh").textContent = mh ? ("多跳 " + (mh.hops ? mh.hops.length : 0) + " 跳") : "单跳";
+    $("tag-mh").className = "tag" + (mh ? "" : " gray");
+    $("foot").textContent = "总耗时 " + ms(m.total_ms) + " · 置信度 " + (m.confidence == null ? "-" : Number(m.confidence).toFixed(2)) + " · 导出时间 " + (m.created_at || "-");
+  }
+
+  function renderHops() {
+    var box = $("hops"); box.innerHTML = "";
+    var mh = data.multihop;
+    if (!mh) { var s = document.createElement("span"); s.className = "hop"; s.textContent = "单跳检索（未触发分解）"; box.appendChild(s); return; }
+    (mh.hops || []).forEach(function (h) {
+      var e = document.createElement("span"); e.className = "hop";
+      e.innerHTML = "#" + h.index + " " + (h.query || "").slice(0, 24) + " <b>+" + h.new_passages + "</b>";
+      box.appendChild(e);
+    });
+    var st = document.createElement("span"); st.className = "hop";
+    st.textContent = "停止：" + (mh.stop_reason || "-"); box.appendChild(st);
+  }
+
+  function renderSubs() {
+    var mh = data.multihop;
+    var subs = mh && mh.sub_questions ? mh.sub_questions : [];
+    if (!subs.length) { $("subs-card").style.display = "none"; return; }
+    $("subs-card").style.display = "";
+    var box = $("subs"); box.innerHTML = "";
+    subs.forEach(function (s) { var li = document.createElement("li"); li.textContent = s; box.appendChild(li); });
+  }
+
+  function renderSteps() {
+    var box = $("steps"); box.innerHTML = "";
+    steps.forEach(function (s, i) {
+      var d = document.createElement("div");
+      d.className = "step" + (i <= idx ? " done" : "") + (i === idx ? " active" : "");
+      var dot = document.createElement("div"); dot.className = "dot";
+      var body = document.createElement("div");
+      var name = document.createElement("div");
+      name.innerHTML = '<span class="st-name">' + (s.stage || s.title || "step") + '</span><span class="st-ms">' + ms(s.elapsed_ms) + '</span>';
+      var det = document.createElement("div"); det.className = "st-detail";
+      det.textContent = (s.detail || "").slice(0, 90);
+      body.appendChild(name); body.appendChild(det);
+      d.appendChild(dot); d.appendChild(body);
+      d.onclick = function () { jump(i); };
+      box.appendChild(d);
+    });
+  }
+
+  function renderSources() {
+    var box = $("sources"); box.innerHTML = "";
+    (data.sources || []).forEach(function (s, i) {
+      var cited = s.cited === true || s.cited === "True" || s.cited === "true";
+      var d = document.createElement("div"); d.className = "src" + (cited ? " cited" : "");
+      var t = document.createElement("div"); t.className = "t";
+      t.textContent = "[" + (i + 1) + "] " + (s.title || s.layer || "来源");
+      var l = document.createElement("div"); l.className = "l";
+      l.textContent = (s.layer || "") + (cited ? " · 已被引用" : "");
+      d.appendChild(t);
+      if (s.url) { var u = document.createElement("a"); u.className = "u"; u.href = s.url; u.textContent = s.url; u.target = "_blank"; u.rel = "noreferrer"; d.appendChild(u); }
+      d.appendChild(l);
+      box.appendChild(d);
+    });
+  }
+
+  function renderCurrent() {
+    var v = $("cur-v");
+    if (idx < 0 || !steps[idx]) { v.textContent = "点击左侧任一步骤查看详情"; return; }
+    var s = steps[idx];
+    v.textContent = "[" + (s.stage || "") + "] " + ms(s.elapsed_ms) + "\n" + (s.detail || "（无详情）");
+  }
+
+  function showAnswer(on) {
+    var a = $("answer");
+    if (on) { a.textContent = data.answer || ""; }
+    else { a.innerHTML = '<span class="ph">播放到末尾后显示最终答案…</span>'; }
+  }
+
+  function jump(i) {
+    idx = Math.max(-1, Math.min(steps.length - 1, i));
+    renderSteps(); renderCurrent();
+    $("scrub").value = steps.length ? Math.round(((idx + 1) / steps.length) * 100) : 0;
+    $("pos").textContent = (idx + 1) + "/" + steps.length;
+    showAnswer(idx >= steps.length - 1);
+  }
+
+  function next() { if (idx < steps.length - 1) jump(idx + 1); else stop(); }
+  function play() {
+    if (timer) { stop(); return; }
+    if (idx >= steps.length - 1) jump(-1);
+    $("play").textContent = "暂停";
+    timer = setInterval(function () {
+      if (idx >= steps.length - 1) { stop(); return; }
+      jump(idx + 1);
+    }, 900 / speed);
+  }
+  function stop() { if (timer) { clearInterval(timer); timer = null; } $("play").textContent = "播放"; }
+
+  $("play").onclick = play;
+  $("next").onclick = function () { stop(); next(); };
+  $("prev").onclick = function () { stop(); jump(idx - 1); };
+  $("scrub").oninput = function (e) {
+    stop();
+    var p = Number(e.target.value) / 100;
+    jump(Math.min(steps.length - 1, Math.floor(p * steps.length) - 1));
+  };
+
+  var drop = $("drop");
+  document.addEventListener("dragover", function (e) { e.preventDefault(); drop.classList.add("over"); });
+  document.addEventListener("dragleave", function () { drop.classList.remove("over"); });
+  document.addEventListener("drop", function (e) {
+    e.preventDefault(); drop.classList.remove("over");
+    var f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (!f) return;
+    var r = new FileReader();
+    r.onload = function () {
+      try {
+        data = JSON.parse(r.result); steps = data.steps || [];
+        stop(); idx = -1;
+        renderMeta(); renderHops(); renderSubs(); renderSteps(); renderSources(); jump(-1);
+        drop.textContent = "已载入：" + f.name;
+      } catch (err) { drop.textContent = "JSON 解析失败：" + err.message; }
+    };
+    r.readAsText(f);
+  });
+
+  renderMeta(); renderHops(); renderSubs(); renderSteps(); renderSources();
+  jump(location.hash === "#end" ? steps.length - 1 : -1);
+})();
+</script>
+</body>
+</html>
