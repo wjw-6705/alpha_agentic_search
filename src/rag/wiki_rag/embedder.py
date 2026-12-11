@@ -121,6 +121,13 @@ def get_model(model_name: str = "BAAI/bge-m3",
     global _MODEL, _MODEL_DEVICE
     dev = _resolve_device(device)
 
+    # CPU 上必须关掉 fp16：PyTorch 的 CPU fp16 算子大量回退为 fp32 转换，
+    # 实测首次编码会卡住十分钟以上（表现为"加载完模型就没动静了"）。
+    # GPU/MPS 上保持 fp16 以省显存、提速。
+    if dev == "cpu" and use_fp16:
+        print("[embedder] device=cpu，自动关闭 fp16（CPU 上 fp16 反而更慢）")
+        use_fp16 = False
+
     if _MODEL is not None and _MODEL_DEVICE == dev:
         return _MODEL
 

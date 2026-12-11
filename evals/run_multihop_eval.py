@@ -42,6 +42,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from evals.datasets import Case, judge, load_bcz, load_gaia  # noqa: E402
+from evals.scoring import format_ok, judge_strict  # noqa: E402
 from src.configs.models_config import override_stage  # noqa: E402
 from src.configs.prompts import build_summary_system  # noqa: E402
 from src.core.llm_client import chat as llm_chat  # noqa: E402
@@ -84,11 +85,21 @@ def _llm(messages: list[dict], *, timeout: float | None = None) -> str:
         raise TimeoutError(f"LLM 调用超过 {tmo:.0f}s") from None
 
 
+# 评测专用格式要求：只在 evals 里加，不进生产 prompt。
+# 目的：让判分对象从"一段带引用的散文"变成"一个字段"，消除
+# "拒答里复述候选名被判对"这类系统性误判（详见 evals/scoring.py）。
+_FORMAT_HINT = (
+    "\n\n【评测格式要求】在回答正文之后，另起一行输出：\n"
+    "FINAL_ANSWER: <最简短的最终答案，不超过 30 字，不带引用标记>\n"
+    "若确实无法确定，就输出 FINAL_ANSWER: UNKNOWN"
+)
+
+
 def _answer(passages, question: str) -> str:
-    """用给定证据调 summary 模型作答（与生产同一套 prompt）。"""
+    """用给定证据调 summary 模型作答（生产 prompt + 评测专用格式要求）。"""
     block, _ = build_evidence_block(passages)
     return _llm([
-        {"role": "system", "content": build_summary_system()},
+        {"role": "system", "content": build_summary_system() + _FORMAT_HINT},
         {"role": "user", "content": build_user_message(question, block)},
     ])
 
@@ -176,7 +187,26 @@ def arm_suggest3(r: LayeredRetriever, q: str) -> tuple[str, dict]:
     }
 
 
-ARMS = {"baseline": arm_baseline, "suggest1": arm_suggest1,
+def arm_multihop(r: LayeredRetriever, q: str) -> tuple[str, dict]:
+    """生产版多跳内核（src/pipeline/multihop.py）的直接调用。
+
+    与 suggest3 的区别：这里跑的是**主链路同一份代码**（分解器 + 循环控制器 +
+    预算与停止判据），评测数字可以直接代表生产行为。
+    """
+    from src.pipeline.multihop import LoopController
+
+    lc = LoopController(r, max_hops=MAX_HOP)
+    res, trace = lc.run(q)
+    return _answer(res.passages, q), {
+        "hops": max(1, len(trace.hops)),
+        "llm_calls": trace.llm_calls + 1,      # +1 是最后的 summary
+        "cov": res.term_coverage,
+        "subs": trace.sub_questions,
+        "stop": trace.stop_reason,
+    }
+
+
+ARMS = {"baseline": arm_baseline, "suggest1": arm_suggest1, "multihop": arm_multihop,
         "suggest3": arm_suggest3}
 
 
@@ -326,12 +356,14 @@ def main() -> int:
                                  "err": str(e)[:200]})
                     continue
                 dt = (time.perf_counter() - t0) * 1000
-                ok = judge(text, c.answer)
+                ok = judge(text, c.answer)                 # legacy：全文包含
+                ok_strict = judge_strict(text, c.answer)   # 严格：只看 FINAL_ANSWER
                 rows.append({"cid": c.cid, "src": c.source, "level": c.level,
-                             "arm": a, "ok": ok, "ms": dt,
+                             "arm": a, "ok": ok, "ok_strict": ok_strict,
+                             "fmt": format_ok(text), "ms": dt,
                              "hops": meta["hops"], "llm": meta["llm_calls"],
                              "cov": meta["cov"], "subs": meta["subs"],
-                             "answer": text[:400]})
+                             "answer": text[:600]})
                 extra = f" subs={meta['subs'][:2]}" if meta["subs"] else ""
                 print(f"  {a:<9} {'✅' if ok else '❌'}  {dt:7.0f}ms  "
                       f"cov={meta['cov']:.2f} hops={meta['hops']} "
@@ -364,6 +396,23 @@ def _report(rows: list[dict], arm_names: list[str]) -> None:
               f"{agg([x for x in sel if x['src']=='gaia'])}"
               f"{agg([x for x in sel if x['src']=='bcz'])[:18].rjust(18)}")
 
+    # ---- 严格判分（FINAL_ANSWER）----
+    def agg_strict(sel: list[dict]) -> str:
+        if not sel:
+            return f"{'—':>16}"
+        ok = sum(1 for x in sel if x.get("ok_strict"))
+        return f"{ok}/{len(sel)} ({ok/len(sel)*100:.0f}%)".rjust(16)
+
+    print(f"\n{'='*88}\n严格判分（FINAL_ANSWER，拒答判错）\n{'='*88}")
+    print(f"{'arm':<10}{'总体':>16}{'GAIA':>16}{'BrowseComp-ZH':>18}{'格式有效率':>12}")
+    for a in arm_names:
+        sel = [x for x in rows if x["arm"] == a]
+        fmt = sum(1 for x in sel if x.get("fmt"))
+        print(f"{a:<10}{agg_strict(sel)}"
+              f"{agg_strict([x for x in sel if x['src'] == 'gaia'])}"
+              f"{agg_strict([x for x in sel if x['src'] == 'bcz'])[:18].rjust(18)}"
+              f"{(str(fmt) + '/' + str(len(sel))).rjust(12)}")
+
     print(f"\n{'='*88}\nGAIA 按 Level\n{'='*88}")
     print(f"{'arm':<10}" + "".join(f"{'L'+l:>16}" for l in ("1", "2", "3")))
     for a in arm_names:
@@ -392,6 +441,7 @@ def _report(rows: list[dict], arm_names: list[str]) -> None:
     if base and len(arm_names) > 1:
         print(f"\n{'='*88}\n相对 baseline 的逐题变化（谁修好了、谁弄坏了）\n{'='*88}")
         bmap = {x["cid"]: x["ok"] for x in base}
+        smap = {x["cid"]: x.get("ok_strict") for x in base}
         for a in arm_names:
             if a == "baseline":
                 continue
@@ -400,6 +450,10 @@ def _report(rows: list[dict], arm_names: list[str]) -> None:
             broke = [x["cid"] for x in sel if not x["ok"] and bmap.get(x["cid"])]
             print(f"{a:<10} 修好 {len(fixed)} {fixed[:6]}  "
                   f"弄坏 {len(broke)} {broke[:6]}")
+            sfixed = [x["cid"] for x in sel if x.get("ok_strict") and not smap.get(x["cid"])]
+            sbroke = [x["cid"] for x in sel if not x.get("ok_strict") and smap.get(x["cid"])]
+            print(f"{'  (严格)':<9} 修好 {len(sfixed)} {sfixed[:6]}  "
+                  f"弄坏 {len(sbroke)} {sbroke[:6]}")
 
 
 if __name__ == "__main__":

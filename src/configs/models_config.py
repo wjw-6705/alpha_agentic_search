@@ -52,6 +52,27 @@ TOKENVERSE_API_KEY_ENV: str = "TOKENVERSE_API_KEY"
 TOKENVERSE_MODEL_PRO: str = os.getenv("TOKENVERSE_MODEL_PRO", "deepseek-v4-pro-0813")
 TOKENVERSE_MODEL_FLASH: str = os.getenv("TOKENVERSE_MODEL_FLASH", "deepseek-v4-flash-0731")
 
+# ---------- 中科大模型网关（OpenAI 兼容）----------
+# 实测（同一道证据题，3518 字 prompt）：关思维链后 3.4~4.7s；
+# 不关则 6.6s 且额外吐 reasoning_content。
+USTC_BASE_URL: str = os.getenv("USTC_BASE_URL", "https://api.llm.ustc.edu.cn/v1")
+USTC_API_KEY_ENV: str = "USTC_API_KEY"
+USTC_MODEL: str = os.getenv("USTC_MODEL", "deepseek-flash")
+
+# 关思维链（DeepSeek 官方 API 与 USTC 网关都认这个字段）。
+# ⚠️ deepseek-flash 默认 effort=high，会把 reasoning 算进 max_tokens：
+#     max_tokens=200 时实测 finish_reason=length、推理 200 tok、正文 0 字，
+#     正是 override_stage 文档里那个"评测全空答案"的坑。故默认关掉。
+_NO_THINK: dict[str, Any] = {"extra_body": {"thinking": {"type": "disabled"}}}
+
+# ---------- DeepSeek 官方 API ----------
+# 2026-11-23 起改用这里：比网关快（实测 20+ tok/s），且 max_tokens 走标准 OpenAI 参数。
+# 2026-12-07：模型切到 DeepSeek-V4.1-Flash。官方 /models 当前只提供
+# deepseek-flash（1048k 上下文）与 deepseek-v4-pro，旧的 deepseek-chat 已不在列表。
+DEEPSEEK_BASE_URL: str = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+DEEPSEEK_API_KEY_ENV: str = "DEEPSEEK_API_KEY"
+DEEPSEEK_MODEL: str = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
+
 
 # key = stage 名称：router（工具路由）/ rewriter（Query 改写）/ summary（最终回答）。
 # 新增阶段直接加 key，业务里用 get_stage_config("xxx") 读取。
@@ -61,22 +82,31 @@ TOKENVERSE_MODEL_FLASH: str = os.getenv("TOKENVERSE_MODEL_FLASH", "deepseek-v4-f
 #     ollama qwen3:4b       663ms
 #     tokenverse v4-pro    6023ms   ← 慢 9 倍
 STAGES: dict[str, dict[str, Any]] = {
+    # router / rewriter 原本在本地 ollama（作者实测 663ms），但那是在 GPU 上且
+    # 模型常驻的前提下。本机实测：router 3.7s、rewriter 6.4~17.2s，因为
+    # 4B 模型在 4GB 显存上会和 BGE-M3 抢显存、被挤到 CPU。
+    # 改走网关后两者各约 1~2s，且释放显存给嵌入模型。
+    # 想回本地：把 provider/base_url/api_key_env 换回 ollama / OLLAMA_HOST / ""，
+    # 并把 extra 改成 {"think": False}。
+    # 2026-11-23 起：三个 stage 全部走 DeepSeek 官方 API。
+    # 换本地 ollama：provider="ollama" / base_url=OLLAMA_HOST / api_key_env="" /
+    # extra={"think": False}，model 改 qwen3:4b-instruct-2507-q8_0。
     "router": {
-        "provider": "ollama",
-        "model": "qwen3:4b-instruct-2507-q8_0",
-        "base_url": OLLAMA_HOST,
-        "api_key_env": "",
+        "provider": "openai",
+        "model": DEEPSEEK_MODEL,
+        "base_url": DEEPSEEK_BASE_URL,
+        "api_key_env": DEEPSEEK_API_KEY_ENV,
         "temperature": 0.0,           # 路由要确定性
-        "extra": {"think": False},
+        "extra": _NO_THINK,
     },
 
     "rewriter": {
-        "provider": "ollama",
-        "model": "qwen3:4b-instruct-2507-q8_0",
-        "base_url": OLLAMA_HOST,
-        "api_key_env": "",
-        "temperature": 0.3,           # 路由要确定性
-        "extra": {"think": False},
+        "provider": "openai",
+        "model": DEEPSEEK_MODEL,
+        "base_url": DEEPSEEK_BASE_URL,
+        "api_key_env": DEEPSEEK_API_KEY_ENV,
+        "temperature": 0.3,
+        "extra": _NO_THINK,
     },
 
     # "rewriter": {
@@ -88,18 +118,38 @@ STAGES: dict[str, dict[str, Any]] = {
     #     "extra": {},
     # },
 
+    # 中科大模型网关（OpenAI 兼容）。实测 deepseek-flash 关思维链后 ~2.4s，
+    # 本地 ollama 同样任务 ~150s（含嵌入），差距主要在生成侧。
+    # 换成本地：把下面四项改成 provider="ollama" / model="qwen3:4b-..." /
+    # base_url=OLLAMA_HOST / api_key_env="" / extra={"think": False}。
     "summary": {
         "provider": "openai",
-        "model": TOKENVERSE_MODEL_PRO,
-        "base_url": TOKENVERSE_BASE_URL,
-        "api_key_env": TOKENVERSE_API_KEY_ENV,
+        "model": DEEPSEEK_MODEL,
+        "base_url": DEEPSEEK_BASE_URL,
+        "api_key_env": DEEPSEEK_API_KEY_ENV,
         "temperature": 0.7,
-        # 关掉思维链。与 router/rewriter 的 {"think": False} 是同一个意图，
-        # 只是远端网关用 `extra_body.thinking` 表达（`think` 是 ollama 私有
-        # 字段，会被 llm_client 的黑名单剔除，对远端无效）。
-        "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
+        # 关思维链：deepseek-flash 默认 effort=high，生成前先吐 reasoning，
+        # 会让 600~900 字的答案慢数倍；限长评测时还会把 max_tokens 吃光。
+        "extra": _NO_THINK,
     },
 }
+
+# ---------- 可选：切回远端网关（需要 API Key）----------
+# 取消注释并把上面的 "summary" 整段注释掉即可：
+#
+#     "summary": {
+#         "provider": "openai",
+#         "model": TOKENVERSE_MODEL_PRO,
+#         "base_url": TOKENVERSE_BASE_URL,
+#         "api_key_env": TOKENVERSE_API_KEY_ENV,
+#         "temperature": 0.7,
+#         "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
+#     },
+#
+# DeepSeek 官方（需 export DEEPSEEK_API_KEY=sk-xxx）：
+#     "provider": "openai", "model": "deepseek-flash",
+#     "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY",
+#     "temperature": 0.7, "extra": _NO_THINK
 
 
 # ---------- 工具函数 ----------

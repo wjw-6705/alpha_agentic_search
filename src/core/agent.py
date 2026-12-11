@@ -50,6 +50,8 @@
   `chat(..., return_result=True)` 返回 `AnswerResult`（sources /
   citations / confidence / trace）。默认仍返回 `str`，既有调用方零改动。
 """
+import os
+
 from src.configs import config
 
 from src.core.llm_client import chat as llm_chat, stream_chat as llm_stream_chat
@@ -206,6 +208,20 @@ class AgenticSearchAgent:
                 qa_cache=self.qa_cache,
                 strategy=rag_strategy,
             )
+
+        # 多跳检索开关（路线图第一项）。**默认关闭**，保证基线行为不变；
+        # 打开后由 LoopController 接管"检索"这一步，其余链路完全不变。
+        # 相关参数见 src/pipeline/multihop.py 顶部说明。
+        self.enable_multihop = os.getenv("MULTIHOP_ENABLED", "false").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        self._multihop = None
+        # 最近一轮多跳的完整轨迹（导出 trace / 前端回放用）；未开多跳时为 None
+        self.last_multihop_trace = None
+        if self.enable_multihop and self.retriever is not None:
+            from src.pipeline.multihop import LoopController
+
+            self._multihop = LoopController(self.retriever)
 
         # 地理位置预取：把 IP 定位的网络等待塞进"用户还没提问"的窗口
         # `context_provider.get_location_context()` 走 ipinfo.io，实测冷调
@@ -700,11 +716,28 @@ class AgenticSearchAgent:
                     # 时效性是"用户意图"的属性，不该由改写结果决定 ——
                     # 详见 `LayeredRetriever.retrieve()` 里 route_query 的完整说明。
                     _t_rag = _time.perf_counter()
-                    rag_result = self.retriever.retrieve(
-                        rewritten, namespace=namespace,
-                        route_query=search_input,
-                        force_web=force_web,
-                    )
+                    if self._multihop is not None:
+                        # 多跳：分解 → 逐跳检索 → 停止判定，返回同构的 RetrievalResult
+                        rag_result, _mh_trace = self._multihop.run(
+                            rewritten,
+                            retrieve_kwargs={
+                                "namespace": namespace,
+                                "route_query": search_input,
+                                "force_web": force_web,
+                            },
+                            on_event=lambda e: _emit(
+                                e.get("stage", "hop"),
+                                e.get("title", "多跳检索"),
+                                e.get("detail", ""),
+                            ),
+                        )
+                        self.last_multihop_trace = _mh_trace
+                    else:
+                        rag_result = self.retriever.retrieve(
+                            rewritten, namespace=namespace,
+                            route_query=search_input,
+                            force_web=force_web,
+                        )
                     _retrieve_ms = int((_time.perf_counter() - _t_rag) * 1000)
                     confidence = rag_result.confidence
                     # 这行曾经被误注释掉，導致 abstention 信号完全失效

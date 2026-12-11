@@ -100,6 +100,12 @@ def _ollama_kwargs(
     ex = _with_keep_alive(extra)
     # 先取出调用方的 options（如果有），与我们的 temperature 合并
     caller_options = dict(ex.pop("options", None) or {})
+    # max_tokens 是 OpenAI 的参数名，ollama 叫 num_predict。
+    # 评测脚本用 override_stage(extra={"max_tokens": N}) 限长，
+    # 走 ollama 时会直接 TypeError: unexpected keyword argument 'max_tokens'，
+    # 这里统一翻译一次（调用方显式给的 options.num_predict 优先）。
+    if "max_tokens" in ex:
+        caller_options.setdefault("num_predict", ex.pop("max_tokens"))
     options: dict[str, Any] = {"temperature": temperature}
     options.update(caller_options)      # 调用方显式传的优先
     return {
