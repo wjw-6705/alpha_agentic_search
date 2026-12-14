@@ -88,8 +88,9 @@ export TOKENVERSE_API_KEY="xxx"
 # export DEEPSEEK_API_KEY="sk-xxx"
 
 # 4) L4 web search (optional; with none configured L4 returns empty and the system still runs on L1/L2/L3/L5)
-#    Chain: IQS → Tavily → Serper → DDG → Bing — whichever is configured gets used. See §5.8
+#    Chain: IQS → DeepSeek → Tavily → Serper → DDG → Bing — whichever is configured gets used. See §5.8
 export IQS_API_KEY="xxx"        # Recommended: returns body text in a single request, no second fetch
+export DEEPSEEK_SEARCH_API_KEY="sk-xxx"  # DeepSeek official Search API; falls back to DEEPSEEK_API_KEY if unset
 export TAVILY_API_KEY="tvly-xxx"
 export SERPER_API_KEY="xxx"     # DDG needs no key and acts as the last resort
 ```
@@ -331,7 +332,7 @@ Ordinary retrieval no longer calls a bare `web_search`; it goes through the full
 | **L1** | QA Cache | diskcache / redis (`src/cache/qa_cache.py`) | written on hit | High-frequency Q&A, milliseconds |
 | **L2** | Commonsense | FAISS + **Wikipedia dump** | offline batch | Textbook knowledge |
 | **L3** | History | FAISS (incremental) | **async write on every successful answer** | User preference / reusable reasoning |
-| **L4** | Web | live (`src/search/searcher.py`, IQS → Tavily → Serper → DDG → Bing) | real-time | News, time-sensitive |
+| **L4** | Web | live (`src/search/searcher.py`, IQS → DeepSeek → Tavily → Serper → DDG → Bing) | real-time | News, time-sensitive |
 | **L5** | Knowledge Graph | SQLite + **Wikidata truthy** | offline batch | Structured facts, multi-hop capable |
 
 For unified encoding (BGE-M3), offline index construction and a full parameter reference, see **[`src/rag/README.md`](src/rag/README.md)**.
@@ -676,7 +677,7 @@ Pure regex, no network, no dependencies, microsecond-level; measured 12% noise r
 L4 does not rely on a single search engine. It is a fallback chain ordered by **body-text completeness × stability**:
 
 ```
-IQS → Tavily → Serper → DDG → DDG(short query) → Bing
+IQS → DeepSeek → Tavily → Serper → DDG → DDG(short query) → Bing
 ```
 
 The first channel returning a non-empty result wins; empty is returned only if all fail. Results go into a shared diskcache.
@@ -690,6 +691,11 @@ collapsing "search → fetch" from two hops into one. Measured:
 |---|---|---|---|
 | IQS | **0.4 s** | 5 | **2828 chars** |
 | Tavily + fetcher | several seconds | 5 | needs a second fetch |
+
+**Why DeepSeek comes 2nd**: [DeepSeek Search API](https://api-docs.deepseek.com/guides/search)
+also returns body text in one request via `need_content`, putting it in the same class as IQS.
+It shares the API key with the model API and only bills requests that return HTTP 200 with non-empty results ($0.75 / 1k).
+⚠️ Its query limit is only **128 characters** (400 otherwise), so it is truncated separately instead of reusing IQS's 500-char limit.
 
 **Why DDG dropped from 2nd to 4th**: DDG needs no login and no key, which is why it originally sat near the front.
 But it is also the **slowest and least stable** channel — no authentication means per-IP rate limiting, and on a cache
@@ -728,6 +734,11 @@ export IQS_API_KEY="xxx"          # unset → the channel is skipped and the cha
 | `IQS_RETURN_MAIN_TEXT` | `true` | Turning it off degrades IQS to an ordinary snippet channel, losing its only advantage |
 | `IQS_TIMEOUT` | `12` | Per-request timeout (seconds) |
 | `IQS_MAX_QUERY_CHARS` | `500` | Query truncation length |
+| `DEEPSEEK_SEARCH_API_KEY` | `$DEEPSEEK_API_KEY` | Empty → skip; defaults to the model key |
+| `DEEPSEEK_SEARCH_ENDPOINT` | `https://api.deepseek.com/v1/tools/search` | Search endpoint |
+| `DEEPSEEK_SEARCH_NEED_CONTENT` | `true` | Turning it off degrades to an ordinary snippet channel |
+| `DEEPSEEK_SEARCH_TIMEOUT` | `8` | Per-request timeout; must stay within the L4 budget |
+| `DEEPSEEK_SEARCH_MAX_QUERY_CHARS` | `128` | Official hard limit; longer queries return 400 |
 
 > ⚠️ **`numResults` must be passed as a string**: the server parses this field as a string.
 > Passing an int is silently ignored and falls back to the default count — no error, the result count just doesn't match.
@@ -801,7 +812,7 @@ alpha_agentic_search/
 │   │   └── followup.py           ★ Follow-up suggestions + streaming delimiter suppression
 │   │
 │   ├── search/               ── Web search ──
-│   │   └── searcher.py           IQS → Tavily → Serper → DDG → Bing fallback + result cache
+│   │   └── searcher.py           IQS → DeepSeek → Tavily → Serper → DDG → Bing fallback + result cache
 │   │
 │   ├── configs/              ── Config tier (three entry points) ──
 │   │   ├── __init__.py           Aggregated exports: STAGES / PROMPTS / render / config

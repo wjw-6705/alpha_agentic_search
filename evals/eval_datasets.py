@@ -32,7 +32,11 @@ BrowseComp-ZH PALIN2018/BrowseComp-ZH（test.parquet，289 题）。
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import Counter
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import NamedTuple
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
@@ -138,6 +142,108 @@ def judge(answer_text: str, gold: str) -> bool:
         # 数字答案：要求前后不是数字，避免 41 命中 2041
         return re.search(rf"(?<![\d.]){re.escape(g)}(?![\d.])", t) is not None
     return g in t
+
+
+# ── FINAL_ANSWER 短答案协议 ──────────────────────────────────────────────
+# 只解析显式 marker 后面的短答案；推理正文、引用编号和问题复述都不参与判分。
+_FINAL_ANSWER_RE = re.compile(
+    r"^\s*FINAL_ANSWER\s*[:：]\s*(.*?)\s*$",
+    re.MULTILINE,
+)
+_ANSWER_SEPARATOR_RE = re.compile(r"[,，;；、]|\s+and\s+", re.I)
+_ANSWER_WRAPPER_RE = re.compile(
+    r"^[\s\"'`“”‘’<(\[{《【$€£¥]+|[\s\"'`“”‘’>)\]}》】。.!？?；;：:,，]+$"
+)
+
+
+class FinalAnswer(NamedTuple):
+    """从模型输出中解析出的最终短答案。
+
+    Attributes:
+        text: 第一个 FINAL_ANSWER 后面的短答案；缺失或为空时是空串。
+        found: 是否找到了非空 marker 行。
+        warning: 格式异常提示，例如 marker 出现多次。
+    """
+
+    text: str
+    found: bool
+    warning: str | None
+
+
+def extract_final_answer(raw: str) -> FinalAnswer:
+    """提取第一个 FINAL_ANSWER 行，不做全文兜底。
+
+    取第一个而不是最后一个：模型后文、网页摘录或 FOLLOWUP 生成结果中
+    可能重复/伪造 marker，第一个显式结论最接近模型的最终判断。
+    """
+    matches = list(_FINAL_ANSWER_RE.finditer(raw or ""))
+    if not matches:
+        return FinalAnswer("", False, None)
+
+    text = matches[0].group(1).strip()
+    warning = "multiple_markers" if len(matches) > 1 else None
+    return FinalAnswer(text, bool(text), warning)
+
+
+def _canonical_answer_item(item: str) -> str:
+    s = unicodedata.normalize("NFKC", str(item)).strip()
+    s = _ANSWER_WRAPPER_RE.sub("", s).strip()
+    s = unicodedata.normalize("NFKC", s).casefold()
+    # 保留数值符号；移除普通标点、Markdown 和空白，让 "Yoshida." 和
+    # "yoshida" 等价，但不做同义改写或翻译。
+    return "".join(
+        ch for ch in s
+        if ch.isalnum() or ch in ".+-"
+    )
+
+
+def _numeric_key(s: str) -> str | None:
+    """把可解析数字归一到统一字符串；非数字返回 None。"""
+    if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", s):
+        return None
+    try:
+        value = Decimal(s)
+    except InvalidOperation:
+        return None
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in ("", "-"):
+        text = "0"
+    return text
+
+
+def _answer_item_key(item: str) -> str:
+    canonical = _canonical_answer_item(item)
+    return _numeric_key(canonical) or canonical
+
+
+def _split_answer_items(answer: str) -> list[str]:
+    return [x for x in _ANSWER_SEPARATOR_RE.split(answer or "") if x.strip()]
+
+
+def judge_final_exact(final_answer: str, gold: str) -> bool:
+    """顺序敏感的 FINAL_ANSWER 判分。"""
+    pred, target = _canonical_answer_item(final_answer), _canonical_answer_item(gold)
+    if not pred or not target:
+        return False
+    if pred == target:
+        return True
+    return _numeric_key(pred) is not None and _numeric_key(pred) == _numeric_key(target)
+
+
+def judge_final_set(final_answer: str, gold: str) -> bool:
+    """多项答案集合判分：单项仍等价 exact；多项允许顺序变化。"""
+    if judge_final_exact(final_answer, gold):
+        return True
+
+    pred_items = _split_answer_items(final_answer)
+    gold_items = _split_answer_items(gold)
+    if len(pred_items) < 2 or len(gold_items) < 2:
+        return False
+    return Counter(_answer_item_key(x) for x in pred_items) == Counter(
+        _answer_item_key(x) for x in gold_items
+    )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 # searcher.py
-"""联网检索：缓存 → IQS → Tavily → Serper → DuckDuckGo → Bing 兜底。
+"""联网检索：缓存 → IQS → DeepSeek → Tavily → Serper → DuckDuckGo → Bing 兜底。
 
 每个 provider 返回原始 list[dict]，统一在 web_search() 末尾标准化为：
   {"title": str, "url": str, "snippet": str}
@@ -276,6 +276,48 @@ def _iqs(query: str, top_k: int, use_proxy: bool) -> list[dict]:
     return out
 
 
+def _deepseek(query: str, top_k: int, use_proxy: bool) -> list[dict]:
+    """DeepSeek 官方 Search API（自研搜索引擎，可一次返回正文）。
+
+    文档：https://api-docs.deepseek.com/guides/search
+    与 IQS 同属「搜索 + 正文一步到位」的通道：need_content=True 时
+    `results[].content` 直接带整页正文，下游 fetcher 无需再抓取。
+
+    计费口径：只有 HTTP 200 且 results 非空的请求才计费（0.75 美元/千次），
+    空结果、失败、超时均免费 —— 因此放在链路前段是安全的。
+    """
+    if not config.DEEPSEEK_SEARCH_API_KEY:
+        return []
+    data = _http_post(
+        config.DEEPSEEK_SEARCH_ENDPOINT,
+        json={
+            # 官方硬限制 1~128 字符，超出直接 400，必须截断。
+            "query": query[:config.DEEPSEEK_SEARCH_MAX_QUERY_CHARS],
+            "count": top_k,
+            "need_content": config.DEEPSEEK_SEARCH_NEED_CONTENT,
+        },
+        headers={
+            "Authorization": f"Bearer {config.DEEPSEEK_SEARCH_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        use_proxy=use_proxy,
+        timeout=config.DEEPSEEK_SEARCH_TIMEOUT,
+    )
+    if not data:
+        return []
+    out: list[dict] = []
+    for it in (data.get("results") or [])[:top_k]:
+        # content 仅在 need_content=True 时非空，summary 兜底；
+        # 只取 content 会让未开启正文的返回变成空证据。
+        body = (it.get("content") or "").strip() or (it.get("summary") or "")
+        out.append({
+            "title": it.get("title", ""),
+            "href": it.get("url", ""),
+            "body": body,
+        })
+    return out
+
+
 def _bing(query: str, top_k: int, use_proxy: bool) -> list[dict]:
     """Bing HTML 兜底（无 API key，解析公开搜索页）。"""
     if requests is None or BeautifulSoup is None:
@@ -315,11 +357,12 @@ def web_search(
     检索链路（前一步无结果才走下一步）：
       0) 缓存命中 → 直接返回
       1) IQS 阿里云 UnifiedSearch（有 key）
-      2) Tavily（有 key）
-      3) Serper（有 key）
-      4) DDG
-      5) DDG（关键词截断）
-      6) Bing HTML 兜底
+      2) DeepSeek Search（有 key）
+      3) Tavily（有 key）
+      4) Serper（有 key）
+      5) DDG
+      6) DDG（关键词截断）
+      7) Bing HTML 兜底
 
     顺序定义在下面的 `pipeline` 列表里，改那一处即可调整引擎与优先级。
 
@@ -363,8 +406,9 @@ def web_search(
     # 因此未配置的引擎是**零开销跳过**，这里不需要加任何 if 判断。
     short = shorten_query(query)
     pipeline = [
-        ("IQS",        _iqs,    query),
-        ("Tavily",     _tavily, query),
+        ("IQS",        _iqs,      query),
+        ("DeepSeek",   _deepseek, query),
+        ("Tavily",     _tavily,   query),
         ("Serper",     _serper, query),
         ("DDG",        _ddg,    query),
         ("DDG-short",  _ddg,    short) if short != query else None,
