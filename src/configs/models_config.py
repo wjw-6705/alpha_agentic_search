@@ -124,13 +124,16 @@ STAGES: dict[str, dict[str, Any]] = {
     # base_url=OLLAMA_HOST / api_key_env="" / extra={"think": False}。
     "summary": {
         "provider": "openai",
-        "model": DEEPSEEK_MODEL,
-        "base_url": DEEPSEEK_BASE_URL,
-        "api_key_env": DEEPSEEK_API_KEY_ENV,
-        "temperature": 0.7,
-        # 关思维链：deepseek-flash 默认 effort=high，生成前先吐 reasoning，
-        # 会让 600~900 字的答案慢数倍；限长评测时还会把 max_tokens 吃光。
-        "extra": _NO_THINK,
+        "model": "glm-4.6",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4/",
+        "api_key_env": "ZHIPU_API_KEY",
+        # 评测对比要求可复现：temperature=0 消除同一证据下答案的随机翻转
+        # （实测 baseline 两次跑分别 10%/30%，噪声淹没方法差异）。
+        "temperature": 0.0,
+        # 关掉思维链。与 router/rewriter 的 {"think": False} 是同一个意图，
+        # 只是远端网关用 `extra_body.thinking` 表达（`think` 是 ollama 私有
+        # 字段，会被 llm_client 的黑名单剔除，对远端无效）。
+        "extra": {"extra_body": {"thinking": {"type": "disabled"}}},
     },
 }
 

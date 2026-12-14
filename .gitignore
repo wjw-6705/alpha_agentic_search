@@ -18,8 +18,8 @@ scripts/__pycache__/
 data/
 data/rag_data/
 # ---- SQLite 运行时临时文件（diskcache 用 WAL 模式）----
-# `data/qa_cache/` 与 `data/search_cache/` 里的 cache.db 是**被追踪**的
-# （仓库自带一批预热问答，让新克隆的人开箱就有 L1 命中）。但 SQLite 的
+# `data/qa_cache/` 里的 cache.db 是**被追踪**的（仓库自带一批预热问答，
+# 让新克隆的人开箱就有 L1 命中）；`data/search_cache/` 属运行期缓存，不入库。但 SQLite 的
 # WAL 模式会额外产生两个**纯运行时**文件：
 #     cache.db-wal  预写日志（本次实测涨到 4MB，且每次读写都在变）
 #     cache.db-shm  共享内存索引（进程间协调用，内容与机器状态绑定）
@@ -81,3 +81,5 @@ evals/out/
 
 # 运行期缓存：不入库（体积随使用增长）
 data/search_cache/*.db
+
+alpha_agentic_search_data.zip

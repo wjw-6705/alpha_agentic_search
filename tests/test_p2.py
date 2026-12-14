@@ -1983,7 +1983,7 @@ class TestParallelEntityExtraction:
         """
         import pytest as _pt
         try:
-            from evals.datasets import load_bcz
+            from evals.eval_datasets import load_bcz
             cases = load_bcz()
         except Exception as e:
             _pt.skip(f"BCZ 数据集不可用: {e}")

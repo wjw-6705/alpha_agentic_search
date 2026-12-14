@@ -29,9 +29,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from evals.datasets import load_bcz  # noqa: E402
+from evals.eval_datasets import load_bcz  # noqa: E402
 from evals.run_multihop_eval import arm_baseline, arm_suggest1  # noqa: E402
-from evals.datasets import judge  # noqa: E402
+from evals.eval_datasets import judge  # noqa: E402
 from src.configs.models_config import override_stage  # noqa: E402
 from src.rag import entities as rag_entities  # noqa: E402
 from src.rag.retriever import LayeredRetriever  # noqa: E402
@@ -70,7 +70,7 @@ def _judge_multi(text: str, keys) -> tuple[bool, int]:
     这类判分假阴性会污染 arm 之间的比较（两个 arm 都被扣分，
     但扣得未必对称），比少测几题危害更大。
     """
-    from evals.datasets import _norm
+    from evals.eval_datasets import _norm
     t = _norm(text or "")
     hit = sum(1 for g in keys if any(_norm(a) in t for a in g))
     return hit == len(keys), hit

@@ -41,7 +41,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from evals.datasets import Case, judge, load_bcz, load_gaia  # noqa: E402
+from evals.eval_datasets import Case, judge, load_bcz, load_gaia  # noqa: E402
 from evals.scoring import format_ok, judge_strict  # noqa: E402
 from src.configs.models_config import override_stage  # noqa: E402
 from src.configs.prompts import build_summary_system  # noqa: E402

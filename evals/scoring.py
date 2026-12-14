@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 
-from evals.datasets import judge as judge_legacy
+from evals.eval_datasets import judge as judge_legacy
 
 # 兼容半角/全角冒号、大小写、前后空格
 _MARK = re.compile(r"FINAL_ANSWER\s*[:：]\s*(.+)", re.I)
