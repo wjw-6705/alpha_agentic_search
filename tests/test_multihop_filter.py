@@ -186,7 +186,16 @@ class TestLoopControllerFilters:
     SUB = "2026年诺贝尔物理学奖得主所在城市是哪个？"
 
     def _patch(self, monkeypatch, subs):
-        monkeypatch.setattr(mh._decomposer, "decompose", lambda question, **kw: list(subs))
+        monkeypatch.setattr(
+            mh._decomposer,
+            "decompose_structured",
+            lambda question, **kw: mh._decomposer.DecomposePlan(
+                sub_questions=[
+                    mh._decomposer.SubQuestion(text=str(s), role="core") for s in subs
+                ],
+                reasoning_only=False,
+            ),
+        )
         # 首跳后仍不足（passages <= 1），合并新证据后视为充分
         monkeypatch.setattr(
             mh._ans,
