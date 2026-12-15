@@ -12,8 +12,10 @@ legacy 6/30 而严格 4/30，就是这个问题。
 ────────────────────────────────────────────────────────────────────
 1. 评测专用 prompt 要求模型在正文后另起一行输出
    FINAL_ANSWER: <不超过 30 字的短答案>
-2. 判分只读这一行；缺失则回退末 200 字，并记为"格式失败"
-3. 拒答（抱歉/无法确定/信息不足…）一律判错
+2. 判分只读这一行；缺失直接判格式失败（不再回退末 200 字做宽松匹配，
+   否则截断推理里的数字 1/3、236.6 会被误判命中 gold）
+3. 拒答检查只看 FINAL_ANSWER 段（正文/尾部免责声明里的"资料中未/无法给出"
+   不再误伤正确短答案；FINAL_ANSWER 本身拒答则一律判错）
 
 与生产的关系：生产 prompt 不变，前端与引用解析完全不受影响。
 """
@@ -50,16 +52,26 @@ def has_refusal(text: str) -> bool:
 
 
 def judge_strict(text: str, gold: str) -> bool:
-    """严格判分：只看 FINAL_ANSWER，拒答判错。"""
+    """严格判分：只看 FINAL_ANSWER 行，缺失直接判错，拒答判错。
+
+    与旧版的区别（2026-12-15 P0 修正）：
+      * 无 FINAL_ANSWER → 直接 False，不再回退末 200 字做宽松包含，
+        避免截断输出里的数字/FOLLOWUP 文本造成假阳性（GAIA-008/013）；
+      * 拒答判断只作用于 FINAL_ANSWER 段，不扫描正文/尾部 200 字，
+        避免解释里的"资料中未找到/无法给出可靠答案"误杀正确短答案
+        （BCZ-148/GAIA-073）。
+    """
     s = text or ""
     if not s.strip():
         return False
     fin = parse_final(s)
-    seg = fin if fin is not None else s[-200:]
-    # 拒答检查：既看最终答案段，也看回答尾部（模型常在结论处承认失败）
-    if has_refusal(seg) or has_refusal(s[-200:]):
+    if fin is None:
         return False
-    return judge_legacy(seg, gold)
+    if fin.strip().upper() in ("UNKNOWN", "N/A"):
+        return False
+    if has_refusal(fin):
+        return False
+    return judge_legacy(fin, gold)
 
 
 def format_ok(text: str) -> bool:
