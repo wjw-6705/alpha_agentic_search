@@ -23,6 +23,12 @@ export MULTIHOP_ENABLED=1     # 打开（默认关闭，保证基线行为不变
 export MULTIHOP_MAX_HOPS=3
 export MULTIHOP_BUDGET_SEC=120
 export MULTIHOP_DECOMPOSE=1   # 0 = 关闭 LLM 分解，只用 planner
+# I-2 分解实体校验：子问题须锚定原问题实体或链式指代（默认开）
+export MULTIHOP_VALIDATE_SUBQ=1
+# I-1 跳间证据筛选：第 2 跳起先剔除明显低相关段落再合并（默认开）
+export MULTIHOP_FILTER_EVIDENCE=1
+export MULTIHOP_HOP_MIN_RELEVANCE=0.3
+export MULTIHOP_HOP_MAX_PASSAGES=6
 ```
 """
 from __future__ import annotations
@@ -36,6 +42,8 @@ from typing import Callable, Optional
 
 from src.core import llm_client
 from src.pipeline import decomposer as _decomposer
+from src.pipeline import evidence_filter as _evf
+from src.pipeline import subq_validator as _subq
 from src.rag import answerability as _ans
 from src.rag.types import Passage, RetrievalResult
 
@@ -77,6 +85,7 @@ class HopRecord:
     new_passages: int = 0
     elapsed_ms: int = 0
     stop_reason: str = ""
+    dropped_passages: int = 0
 
 
 @dataclass
@@ -85,6 +94,7 @@ class MultiHopTrace:
     hops: list[HopRecord] = field(default_factory=list)
     stop_reason: str = ""
     sub_questions: list[str] = field(default_factory=list)
+    dropped_sub_questions: list[str] = field(default_factory=list)
     llm_calls: int = 0
     total_ms: int = 0
 
@@ -94,11 +104,13 @@ class MultiHopTrace:
             "llm_calls": self.llm_calls,
             "total_ms": self.total_ms,
             "sub_questions": list(self.sub_questions),
+            "dropped_sub_questions": list(self.dropped_sub_questions),
             "hops": [
                 {
                     "index": h.index, "query": h.query,
                     "passages": h.passages, "new_passages": h.new_passages,
                     "elapsed_ms": h.elapsed_ms, "stop_reason": h.stop_reason,
+                    "dropped_passages": h.dropped_passages,
                 }
                 for h in self.hops
             ],
@@ -130,6 +142,10 @@ class LoopController:
         enable_decompose: Optional[bool] = None,
         min_new_passages: int = 1,
         planner_stage: str = "rewriter",
+        validate_subq: Optional[bool] = None,
+        filter_evidence: Optional[bool] = None,
+        min_relevance: Optional[float] = None,
+        max_passages_per_hop: Optional[int] = None,
     ) -> None:
         self.retriever = retriever
         self.max_hops = max_hops if max_hops is not None else _env_int("MULTIHOP_MAX_HOPS", 3)
@@ -137,6 +153,22 @@ class LoopController:
         self.enable_decompose = enable_decompose if enable_decompose is not None else _env_bool("MULTIHOP_DECOMPOSE", True)
         self.min_new_passages = max(0, min_new_passages)
         self.planner_stage = planner_stage
+        self.validate_subq = (
+            validate_subq if validate_subq is not None
+            else _env_bool("MULTIHOP_VALIDATE_SUBQ", True)
+        )
+        self.filter_evidence = (
+            filter_evidence if filter_evidence is not None
+            else _env_bool("MULTIHOP_FILTER_EVIDENCE", True)
+        )
+        self.min_relevance = (
+            min_relevance if min_relevance is not None
+            else _env_float("MULTIHOP_HOP_MIN_RELEVANCE", _evf.DEFAULT_MIN_RELEVANCE)
+        )
+        self.max_passages_per_hop = (
+            max_passages_per_hop if max_passages_per_hop is not None
+            else _env_int("MULTIHOP_HOP_MAX_PASSAGES", _evf.DEFAULT_MAX_KEEP)
+        )
 
     # ------------------------------------------------------------------ #
     def _plan_next(self, question: str, passages: list[Passage]) -> tuple[bool, str]:
@@ -194,6 +226,15 @@ class LoopController:
         if self.enable_decompose:
             subs = _decomposer.decompose(question)
             trace.llm_calls += 1 if subs else 0
+            if subs and self.validate_subq:
+                kept, dropped = _subq.validate_sub_questions(question, subs)
+                if dropped:
+                    trace.dropped_sub_questions = list(dropped)
+                    emit(
+                        "decompose_filter",
+                        f"筛除 {len(dropped)} 个未锚定子问题：{'; '.join(d[:20] for d in dropped)}",
+                    )
+                subs = kept
             if subs:
                 trace.sub_questions = list(subs)
                 emit("decompose", f"{len(subs)} 个子问题：{'; '.join(s[:20] for s in subs)}")
@@ -273,7 +314,16 @@ class LoopController:
                 trace.stop_reason = "retrieve_error"
                 break
 
-            merged = _merge_passages(passages, list(r.passages))
+            raw_passages = list(r.passages)
+            hop_passages = raw_passages
+            dropped_cnt = 0
+            if self.filter_evidence and hop_passages:
+                hop_passages, dropped_cnt = _evf.filter_hop_passages(
+                    hop_passages,
+                    min_relevance=self.min_relevance,
+                    max_keep=self.max_passages_per_hop,
+                )
+            merged = _merge_passages(passages, hop_passages)
             new_cnt = len(merged) - len(passages)
             passages = merged
             for k, v in (r.layer_hits or {}).items():
@@ -281,10 +331,15 @@ class LoopController:
             web_fallback = web_fallback or bool(getattr(r, "web_fallback", False))
             confidence = max(confidence, float(getattr(r, "confidence", 0.0) or 0.0))
             trace.hops.append(HopRecord(
-                index=hop, query=nq, passages=len(r.passages), new_passages=new_cnt,
+                index=hop, query=nq, passages=len(raw_passages), new_passages=new_cnt,
                 elapsed_ms=int((time.perf_counter() - _t) * 1000),
+                dropped_passages=dropped_cnt,
             ))
-            emit("hop", f"第 {hop} 跳「{nq[:30]}」新增 {new_cnt} 段")
+            emit(
+                "hop",
+                f"第 {hop} 跳「{nq[:30]}」新增 {new_cnt} 段"
+                + (f"，筛除 {dropped_cnt} 段" if dropped_cnt else ""),
+            )
 
             if new_cnt < self.min_new_passages:
                 trace.stop_reason = "no_new_evidence"
