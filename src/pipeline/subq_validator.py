@@ -188,3 +188,37 @@ def validate_sub_questions(
             dropped.append(s)
 
     return kept, dropped
+
+
+def is_query_grounded(
+    query: str,
+    question: str,
+    evidence_text: str = "",
+) -> bool:
+    """planner 下一跳查询锚定校验（P2）。
+
+    上下文 = 原问题 ∪ 已检索证据文本（调用方应只传前几段摘要，避免 jieba
+    处理超长文本）。规则与 validate_sub_questions 同源：
+      1. 共享强锚点 → 通过；
+      2. 引入上下文没有的新强锚点且无指代词：
+         共享 >= 2 个实词视为合理具体化，通过；否则拒绝（漂移）；
+      3. 指代链或存在一般实词重叠 → 通过；
+      4. 上下文没有任何锚点（无法判定）→ 保守通过。
+    """
+    q = (query or "").strip()
+    if not q:
+        return False
+    q_strong, q_content = extract_anchors(question or "")
+    e_strong, e_content = extract_anchors(evidence_text or "") if evidence_text else (set(), set())
+    ctx_strong = q_strong | e_strong
+    ctx_content = q_content | e_content
+    if not ctx_strong and not ctx_content:
+        return True
+
+    s_strong, _s_content = extract_anchors(q)
+    if any(_contains(q, a) for a in ctx_strong):
+        return True
+    shared_content_count = sum(1 for a in ctx_content if _contains(q, a))
+    if s_strong and not _has_reference(q):
+        return shared_content_count >= MIN_SHARED_CONTENT_FOR_NEW_ANCHOR
+    return shared_content_count > 0 or (_has_reference(q) and not s_strong)

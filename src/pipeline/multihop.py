@@ -29,6 +29,11 @@ export MULTIHOP_VALIDATE_SUBQ=1
 export MULTIHOP_FILTER_EVIDENCE=1
 export MULTIHOP_HOP_MIN_RELEVANCE=0.3
 export MULTIHOP_HOP_MAX_PASSAGES=6
+# P2 多跳编排守门（默认开）
+export MULTIHOP_SUBQ_ROLES=1          # core/auxiliary 子问题角色
+export MULTIHOP_SEARCH_OPTIONAL=0     # 是否额外检索 auxiliary（默认跳过）
+export MULTIHOP_REASONING_GUARD=1     # reasoning_only 时跳过 planner 追加跳
+export MULTIHOP_PLANNER_VALIDATE=1    # planner query 的 fills_gap + 锚定校验
 ```
 """
 from __future__ import annotations
@@ -49,8 +54,14 @@ from src.rag.types import Passage, RetrievalResult
 
 _PLANNER_SYS = """你是检索规划器。给定用户问题和已检索到的证据，判断证据是否足以完整回答。
 若不足，给出**下一步应该检索的具体 query**：必须是可独立检索的完整问句，
-把已从证据中确认的中间实体名代入进去。
-严格只输出一行 JSON：{"enough": true/false, "next_query": "..."}"""
+把已从证据中确认的中间实体名代入进去，且必须锚定原问题或证据中出现的实体。
+
+如果缺失的是需要自身推理/计算的内容（数学、谜题、常识推断），而不是某个
+外部可检索的具体事实，必须输出 enough=true，不要追加检索。
+
+严格只输出一行 JSON，不要解释：
+{"enough": true/false, "next_query": "...", "fills_gap": "这一步要补的缺失事实是什么"}
+enough=true 时 next_query 与 fills_gap 可留空；enough=false 时 fills_gap 必填。"""
 
 _JSON_RE = re.compile(r"\{.*\}", re.S)
 
@@ -86,6 +97,7 @@ class HopRecord:
     elapsed_ms: int = 0
     stop_reason: str = ""
     dropped_passages: int = 0
+    fills_gap: str = ""
 
 
 @dataclass
@@ -95,6 +107,8 @@ class MultiHopTrace:
     stop_reason: str = ""
     sub_questions: list[str] = field(default_factory=list)
     dropped_sub_questions: list[str] = field(default_factory=list)
+    optional_sub_questions: list[str] = field(default_factory=list)
+    sub_question_roles: dict[str, str] = field(default_factory=dict)
     llm_calls: int = 0
     total_ms: int = 0
 
@@ -105,12 +119,15 @@ class MultiHopTrace:
             "total_ms": self.total_ms,
             "sub_questions": list(self.sub_questions),
             "dropped_sub_questions": list(self.dropped_sub_questions),
+            "optional_sub_questions": list(self.optional_sub_questions),
+            "sub_question_roles": dict(self.sub_question_roles),
             "hops": [
                 {
                     "index": h.index, "query": h.query,
                     "passages": h.passages, "new_passages": h.new_passages,
                     "elapsed_ms": h.elapsed_ms, "stop_reason": h.stop_reason,
                     "dropped_passages": h.dropped_passages,
+                    "fills_gap": h.fills_gap,
                 }
                 for h in self.hops
             ],
@@ -146,6 +163,10 @@ class LoopController:
         filter_evidence: Optional[bool] = None,
         min_relevance: Optional[float] = None,
         max_passages_per_hop: Optional[int] = None,
+        subq_roles: Optional[bool] = None,
+        search_optional: Optional[bool] = None,
+        reasoning_guard: Optional[bool] = None,
+        planner_validate: Optional[bool] = None,
     ) -> None:
         self.retriever = retriever
         self.max_hops = max_hops if max_hops is not None else _env_int("MULTIHOP_MAX_HOPS", 3)
@@ -169,10 +190,67 @@ class LoopController:
             max_passages_per_hop if max_passages_per_hop is not None
             else _env_int("MULTIHOP_HOP_MAX_PASSAGES", _evf.DEFAULT_MAX_KEEP)
         )
+        self.subq_roles = (
+            subq_roles if subq_roles is not None
+            else _env_bool("MULTIHOP_SUBQ_ROLES", True)
+        )
+        self.search_optional = (
+            search_optional if search_optional is not None
+            else _env_bool("MULTIHOP_SEARCH_OPTIONAL", False)
+        )
+        self.reasoning_guard = (
+            reasoning_guard if reasoning_guard is not None
+            else _env_bool("MULTIHOP_REASONING_GUARD", True)
+        )
+        self.planner_validate = (
+            planner_validate if planner_validate is not None
+            else _env_bool("MULTIHOP_PLANNER_VALIDATE", True)
+        )
+
+    def _make_plan(self, question: str):
+        """按 subq_roles 开关取结构化分解计划（失败降级为空计划）。"""
+        if self.subq_roles and hasattr(_decomposer, "decompose_structured"):
+            return _decomposer.decompose_structured(question)
+        subs = _decomposer.decompose(question) or []
+        return _decomposer.DecomposePlan(
+            sub_questions=[_decomposer.SubQuestion(text=str(s), role="core") for s in subs],
+            reasoning_only=False,
+        )
+
+    def _query_grounded(self, query: str, question: str, passages: list[Passage]) -> bool:
+        parts: list[str] = []
+        for p in passages[:3]:
+            parts.append((getattr(p, "title", "") or "")[:80])
+            parts.append((getattr(p, "text", "") or "")[:200])
+        return _subq.is_query_grounded(query, question, "\n".join(parts))
+
+    @staticmethod
+    def _pick_next_sub(
+        cands: list[str], passages: list[Passage], used: set[str]
+    ) -> tuple[str, list[str]]:
+        """从候选子问题里选出第一个尚未被证据覆盖的，并保留其余未覆盖者。"""
+        remain: list[str] = []
+        nq = ""
+        for cand in cands:
+            cand = (cand or "").strip()
+            if not cand or cand in used:
+                continue
+            insuf_sub, _c, _m = _ans.is_evidence_insufficient(cand, passages)
+            if insuf_sub and not nq:
+                nq = cand
+                remain.append(cand)
+            elif not insuf_sub:
+                continue
+            else:
+                remain.append(cand)
+        return nq, remain
 
     # ------------------------------------------------------------------ #
-    def _plan_next(self, question: str, passages: list[Passage]) -> tuple[bool, str]:
-        """让 planner 判断是否够了、下一跳查什么。失败则返回 (True, "")。"""
+    def _plan_next(self, question: str, passages: list[Passage]) -> tuple[bool, str, str]:
+        """让 planner 判断是否够了、下一跳查什么、要补什么缺口。
+
+        返回 (enough, next_query, fills_gap)；失败则 (True, "", "")。
+        """
         block = "\n\n".join(
             f"[{i}] {p.title or p.layer}\n{p.text[:300]}"
             for i, p in enumerate(passages[:6], 1)
@@ -187,18 +265,22 @@ class LoopController:
             )
         except Exception as e:
             print(f"[multihop] planner 失败，停止迭代: {type(e).__name__}")
-            return True, ""
+            return True, "", ""
 
         m = _JSON_RE.search(raw or "")
         if not m:
-            return True, ""
+            return True, "", ""
         try:
             plan = json.loads(m.group(0))
         except Exception:
-            return True, ""
+            return True, "", ""
         if plan.get("enough"):
-            return True, ""
-        return False, str(plan.get("next_query") or "").strip()
+            return True, "", ""
+        return (
+            False,
+            str(plan.get("next_query") or "").strip(),
+            str(plan.get("fills_gap") or "").strip(),
+        )
 
     # ------------------------------------------------------------------ #
     def run(
@@ -222,22 +304,46 @@ class LoopController:
                 pass
 
         # 1) 分解（一次 LLM；失败/单跳则返回空）
-        subs: list[str] = []
+        plan = _decomposer.DecomposePlan()
+        core_texts: list[str] = []
+        optional_texts: list[str] = []
         if self.enable_decompose:
-            subs = _decomposer.decompose(question)
-            trace.llm_calls += 1 if subs else 0
-            if subs and self.validate_subq:
-                kept, dropped = _subq.validate_sub_questions(question, subs)
+            plan = self._make_plan(question)
+            kept_sqs = list(plan.sub_questions)
+            trace.llm_calls += 1 if (kept_sqs or plan.reasoning_only) else 0
+            if kept_sqs and self.validate_subq:
+                texts = [sq.text for sq in kept_sqs]
+                kept_texts, dropped = _subq.validate_sub_questions(question, texts)
                 if dropped:
                     trace.dropped_sub_questions = list(dropped)
                     emit(
                         "decompose_filter",
                         f"筛除 {len(dropped)} 个未锚定子问题：{'; '.join(d[:20] for d in dropped)}",
                     )
-                subs = kept
-            if subs:
-                trace.sub_questions = list(subs)
-                emit("decompose", f"{len(subs)} 个子问题：{'; '.join(s[:20] for s in subs)}")
+                kept_set = set(kept_texts)
+                kept_sqs = [sq for sq in kept_sqs if sq.text in kept_set]
+            if kept_sqs:
+                core_sqs = [sq for sq in kept_sqs if sq.role == "core"]
+                opt_sqs = [sq for sq in kept_sqs if sq.role == "auxiliary"]
+                if not core_sqs:
+                    core_sqs, opt_sqs = opt_sqs, []
+                core_set = {sq.text for sq in core_sqs}
+                core_texts = [sq.text for sq in kept_sqs if sq.text in core_set]
+                optional_texts = [sq.text for sq in kept_sqs if sq.text not in core_set]
+                trace.sub_questions = [sq.text for sq in kept_sqs]
+                trace.optional_sub_questions = list(optional_texts)
+                trace.sub_question_roles = {
+                    sq.text: ("core" if sq.text in core_set else "auxiliary")
+                    for sq in kept_sqs
+                }
+                opt_part = (
+                    f" / {len(optional_texts)} 个辅助子问题" if optional_texts else ""
+                )
+                emit(
+                    "decompose",
+                    f"{len(core_texts)} 个核心子问题{opt_part}："
+                    f"{'; '.join(s[:20] for s in core_texts)}",
+                )
 
         # 2) 首跳
         _t = time.perf_counter()
@@ -252,9 +358,19 @@ class LoopController:
         ))
 
         used: set[str] = {question}
-        pending = [s for s in subs if s not in used]
+        pending_core = [s for s in core_texts if s not in used]
+        pending_optional = (
+            [s for s in optional_texts if s not in used] if self.search_optional else []
+        )
+        has_subs = bool(core_texts)
+        # P2：纯推理/计算题（无 core 子问题且 reasoning_only=true）不再触发 planner 追加跳
+        skip_loop = bool(
+            self.reasoning_guard and plan.reasoning_only and not core_texts
+        )
         hop = 0
-        while True:
+        if skip_loop:
+            trace.stop_reason = "reasoning_only"
+        while not skip_loop:
             if time.perf_counter() - t0 > self.budget_sec:
                 trace.stop_reason = "budget"
                 break
@@ -263,26 +379,16 @@ class LoopController:
                 break
 
             # 停止判定分两种模式：
-            #   A) 有子问题 → 用「子问题覆盖率」驱动。原问题整体覆盖率会被
-            #      "人口""大学"这类词偶然命中而误判为充分（实测首跳就停），
-            #      必须逐个检查子问题，才能把分解真正执行下去。
-            #   B) 无子问题（单跳题）→ 退回原问题覆盖率 gate + planner。
+            #   A) 有 core 子问题 → 用「core 子问题覆盖率」驱动（auxiliary 默认不阻塞）；
+            #   B) 无子问题（单跳题）→ 原问题覆盖率 gate + planner（带 P2 守门校验）。
             nq = ""
-            if pending:
-                remain: list[str] = []
-                for cand in pending:
-                    cand = cand.strip()
-                    if not cand or cand in used:
-                        continue
-                    insuf_sub, _c, _m = _ans.is_evidence_insufficient(cand, passages)
-                    if insuf_sub and not nq:
-                        nq = cand          # 第一个尚未被证据覆盖的子问题
-                        remain.append(cand)  # 留到下一轮再判断
-                    elif not insuf_sub:
-                        continue            # 已覆盖，丢弃
-                    else:
-                        remain.append(cand)
-                pending = remain
+            fills_gap = ""
+            if has_subs:
+                nq, pending_core = self._pick_next_sub(pending_core, passages, used)
+                if not nq and self.search_optional:
+                    nq, pending_optional = self._pick_next_sub(
+                        pending_optional, passages, used
+                    )
                 if not nq:
                     trace.stop_reason = "subs_covered"
                     break
@@ -291,11 +397,21 @@ class LoopController:
                 if not insufficient:
                     trace.stop_reason = "sufficient"
                     break
-                enough, nq = self._plan_next(question, passages)
+                enough, nq, fills_gap = self._plan_next(question, passages)
                 trace.llm_calls += 1
                 if enough:
                     trace.stop_reason = "planner_enough"
                     break
+                if not nq:
+                    trace.stop_reason = "no_query"
+                    break
+                if self.planner_validate:
+                    if not fills_gap:
+                        trace.stop_reason = "planner_no_gap"
+                        break
+                    if not self._query_grounded(nq, question, passages):
+                        trace.stop_reason = "planner_query_unanchored"
+                        break
 
             if not nq:
                 trace.stop_reason = "no_query"
@@ -334,11 +450,13 @@ class LoopController:
                 index=hop, query=nq, passages=len(raw_passages), new_passages=new_cnt,
                 elapsed_ms=int((time.perf_counter() - _t) * 1000),
                 dropped_passages=dropped_cnt,
+                fills_gap=fills_gap,
             ))
             emit(
                 "hop",
                 f"第 {hop} 跳「{nq[:30]}」新增 {new_cnt} 段"
-                + (f"，筛除 {dropped_cnt} 段" if dropped_cnt else ""),
+                + (f"，筛除 {dropped_cnt} 段" if dropped_cnt else "")
+                + (f"，缺口：{fills_gap[:30]}" if fills_gap else ""),
             )
 
             if new_cnt < self.min_new_passages:
