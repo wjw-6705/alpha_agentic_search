@@ -482,6 +482,9 @@ class AgenticSearchAgent:
         _t_start = _time.perf_counter()
         _t_prev = [_t_start]               # 用 list 包裹以便闭包内可变更
         trace: list[dict] = []             # 把事件也收集到 AnswerResult.trace
+        # 每轮 chat 先清空上一轮多跳轨迹，避免 NO_SEARCH/工具/缓存等短路路径
+        # 残留上一题的 last_multihop_trace（主链路冒烟暴露的接线问题）。
+        self.last_multihop_trace = None
 
         def _emit(stage: str, title: str, detail: str = "",
                   elapsed_ms: Optional[int] = None) -> None:
@@ -720,6 +723,7 @@ class AgenticSearchAgent:
                         # 多跳：分解 → 逐跳检索 → 停止判定，返回同构的 RetrievalResult
                         rag_result, _mh_trace = self._multihop.run(
                             rewritten,
+                            planning_question=search_input,
                             retrieve_kwargs={
                                 "namespace": namespace,
                                 "route_query": search_input,

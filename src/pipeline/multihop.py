@@ -287,13 +287,22 @@ class LoopController:
         self,
         question: str,
         *,
+        planning_question: Optional[str] = None,
         retrieve_kwargs: Optional[dict] = None,
         on_event: Optional[Callable[[dict], None]] = None,
     ) -> tuple[RetrievalResult, MultiHopTrace]:
-        """执行多跳检索；返回与单跳兼容的结果 + 轨迹。"""
+        """执行多跳检索；返回与单跳兼容的结果 + 轨迹。
+
+        Args:
+            question: 检索用 query（可能是改写后的短 query），用于首跳/覆盖判定。
+            planning_question: 分解、I-2 校验与 planner 使用的原始问题；
+                缺省为 question。主链路会传原始用户问题，避免搜索引擎短 query
+                丢失题干约束导致 core/auxiliary 拆偏。
+        """
         t0 = time.perf_counter()
         kw = dict(retrieve_kwargs or {})
         trace = MultiHopTrace()
+        pq = (planning_question or question or "").strip() or question
 
         def emit(stage: str, detail: str) -> None:
             if on_event is None:
@@ -308,12 +317,12 @@ class LoopController:
         core_texts: list[str] = []
         optional_texts: list[str] = []
         if self.enable_decompose:
-            plan = self._make_plan(question)
+            plan = self._make_plan(pq)
             kept_sqs = list(plan.sub_questions)
             trace.llm_calls += 1 if (kept_sqs or plan.reasoning_only) else 0
             if kept_sqs and self.validate_subq:
                 texts = [sq.text for sq in kept_sqs]
-                kept_texts, dropped = _subq.validate_sub_questions(question, texts)
+                kept_texts, dropped = _subq.validate_sub_questions(pq, texts)
                 if dropped:
                     trace.dropped_sub_questions = list(dropped)
                     emit(
@@ -397,7 +406,7 @@ class LoopController:
                 if not insufficient:
                     trace.stop_reason = "sufficient"
                     break
-                enough, nq, fills_gap = self._plan_next(question, passages)
+                enough, nq, fills_gap = self._plan_next(pq, passages)
                 trace.llm_calls += 1
                 if enough:
                     trace.stop_reason = "planner_enough"
