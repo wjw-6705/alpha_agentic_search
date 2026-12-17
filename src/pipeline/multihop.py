@@ -34,6 +34,10 @@ export MULTIHOP_SUBQ_ROLES=1          # core/auxiliary 子问题角色
 export MULTIHOP_SEARCH_OPTIONAL=0     # 是否额外检索 auxiliary（默认跳过）
 export MULTIHOP_REASONING_GUARD=1     # reasoning_only 时跳过 planner 追加跳
 export MULTIHOP_PLANNER_VALIDATE=1    # planner query 的 fills_gap + 锚定校验
+# MuSiQue 类长链多跳的停止/预算改进（默认开）
+export MULTIHOP_DYNAMIC_HOPS=1        # 按 core 子问题数放宽 max_hops（len(core)+1）
+export MULTIHOP_MAX_HOPS_HARD=5       # 动态放宽后的硬上限
+export MULTIHOP_ENSURE_CHAIN_HOPS=1   # 未执行的核心子问题 + 原问题覆盖不足时不早停
 ```
 """
 from __future__ import annotations
@@ -167,6 +171,9 @@ class LoopController:
         search_optional: Optional[bool] = None,
         reasoning_guard: Optional[bool] = None,
         planner_validate: Optional[bool] = None,
+        dynamic_hops: Optional[bool] = None,
+        max_hops_hard: Optional[int] = None,
+        ensure_chain_hops: Optional[bool] = None,
     ) -> None:
         self.retriever = retriever
         self.max_hops = max_hops if max_hops is not None else _env_int("MULTIHOP_MAX_HOPS", 3)
@@ -205,6 +212,19 @@ class LoopController:
         self.planner_validate = (
             planner_validate if planner_validate is not None
             else _env_bool("MULTIHOP_PLANNER_VALIDATE", True)
+        )
+        self.dynamic_hops = (
+            dynamic_hops if dynamic_hops is not None
+            else _env_bool("MULTIHOP_DYNAMIC_HOPS", True)
+        )
+        self.max_hops_hard = max(
+            self.max_hops,
+            max_hops_hard if max_hops_hard is not None
+            else _env_int("MULTIHOP_MAX_HOPS_HARD", 5),
+        )
+        self.ensure_chain_hops = (
+            ensure_chain_hops if ensure_chain_hops is not None
+            else _env_bool("MULTIHOP_ENSURE_CHAIN_HOPS", True)
         )
 
     def _make_plan(self, question: str):
@@ -287,13 +307,22 @@ class LoopController:
         self,
         question: str,
         *,
+        planning_question: Optional[str] = None,
         retrieve_kwargs: Optional[dict] = None,
         on_event: Optional[Callable[[dict], None]] = None,
     ) -> tuple[RetrievalResult, MultiHopTrace]:
-        """执行多跳检索；返回与单跳兼容的结果 + 轨迹。"""
+        """执行多跳检索；返回与单跳兼容的结果 + 轨迹。
+
+        Args:
+            question: 检索用 query（可能是改写后的短 query），用于首跳/覆盖判定。
+            planning_question: 分解、I-2 校验与 planner 使用的原始问题；
+                缺省为 question。主链路会传原始用户问题，避免搜索引擎短 query
+                丢失题干约束导致 core/auxiliary 拆偏。
+        """
         t0 = time.perf_counter()
         kw = dict(retrieve_kwargs or {})
         trace = MultiHopTrace()
+        pq = (planning_question or question or "").strip() or question
 
         def emit(stage: str, detail: str) -> None:
             if on_event is None:
@@ -308,12 +337,12 @@ class LoopController:
         core_texts: list[str] = []
         optional_texts: list[str] = []
         if self.enable_decompose:
-            plan = self._make_plan(question)
+            plan = self._make_plan(pq)
             kept_sqs = list(plan.sub_questions)
             trace.llm_calls += 1 if (kept_sqs or plan.reasoning_only) else 0
             if kept_sqs and self.validate_subq:
                 texts = [sq.text for sq in kept_sqs]
-                kept_texts, dropped = _subq.validate_sub_questions(question, texts)
+                kept_texts, dropped = _subq.validate_sub_questions(pq, texts)
                 if dropped:
                     trace.dropped_sub_questions = list(dropped)
                     emit(
@@ -363,6 +392,12 @@ class LoopController:
             [s for s in optional_texts if s not in used] if self.search_optional else []
         )
         has_subs = bool(core_texts)
+        # P2/MuSiQue 改进：按 core 子问题数动态放宽跳数上限（1 首跳 + N 条 core 链）
+        effective_max_hops = self.max_hops
+        if self.dynamic_hops and core_texts:
+            effective_max_hops = max(
+                self.max_hops, min(self.max_hops_hard, len(core_texts) + 1)
+            )
         # P2：纯推理/计算题（无 core 子问题且 reasoning_only=true）不再触发 planner 追加跳
         skip_loop = bool(
             self.reasoning_guard and plan.reasoning_only and not core_texts
@@ -374,7 +409,7 @@ class LoopController:
             if time.perf_counter() - t0 > self.budget_sec:
                 trace.stop_reason = "budget"
                 break
-            if hop >= self.max_hops - 1:
+            if hop >= effective_max_hops - 1:
                 trace.stop_reason = "max_hops"
                 break
 
@@ -389,6 +424,20 @@ class LoopController:
                     nq, pending_optional = self._pick_next_sub(
                         pending_optional, passages, used
                     )
+                if (
+                    not nq
+                    and self.ensure_chain_hops
+                    and len(core_texts) >= 2
+                    and hop < effective_max_hops - 1
+                ):
+                    # 词面覆盖率把 core 子问题判成"已覆盖"时可能早停（MuSiQue 2hop
+                    # 实测大量 1 跳即停）；若原问题覆盖仍不足且有 core 子问题从未
+                    # 真正检索过，则补执行下一条链式子问题，防止假收敛。
+                    unqueried = [s for s in core_texts if s not in used]
+                    if unqueried:
+                        insuf_q, _cq, _mq = _ans.is_evidence_insufficient(pq, passages)
+                        if insuf_q:
+                            nq = unqueried[0]
                 if not nq:
                     trace.stop_reason = "subs_covered"
                     break
@@ -397,7 +446,7 @@ class LoopController:
                 if not insufficient:
                     trace.stop_reason = "sufficient"
                     break
-                enough, nq, fills_gap = self._plan_next(question, passages)
+                enough, nq, fills_gap = self._plan_next(pq, passages)
                 trace.llm_calls += 1
                 if enough:
                     trace.stop_reason = "planner_enough"

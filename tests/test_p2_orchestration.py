@@ -269,6 +269,57 @@ class TestP2Loop:
         assert trace.stop_reason == "planner_query_unanchored"
         assert retr.calls == [self.Q]
 
+    def test_planning_question_used_for_decompose_validate_and_planner(self, monkeypatch):
+        """planning_question（原始问题）用于分解/I-2/planner，检索仍用 question。"""
+        plan = self._plan([(self.CORE, "core")])
+        seen = {}
+
+        def dec(q, **kw):
+            seen["decompose_q"] = q
+            return plan
+
+        def valid(q, subs):
+            seen["validate_q"] = q
+            return list(subs), []
+
+        monkeypatch.setattr(mh._decomposer, "decompose_structured", dec)
+        monkeypatch.setattr(mh._subq, "validate_sub_questions", valid)
+        monkeypatch.setattr(
+            mh._ans,
+            "is_evidence_insufficient",
+            lambda query, passages, **kw: (len(list(passages)) <= 1, 0.5, set()),
+        )
+        retr = FakeRetriever({
+            "rewritten q": RetrievalResult(query="rewritten q", passages=[_p("first")]),
+            self.CORE: RetrievalResult(query=self.CORE, passages=[_p("hop")]),
+        })
+        lc = mh.LoopController(retr, max_hops=2, filter_evidence=False)
+        lc.run("rewritten q", planning_question="original full question")
+        assert seen["decompose_q"] == "original full question"
+        assert seen["validate_q"] == "original full question"
+        assert retr.calls[0] == "rewritten q"
+
+        # planner 路径同样用原始问题
+        plan2 = decomposer.DecomposePlan(sub_questions=[], reasoning_only=False)
+        monkeypatch.setattr(
+            mh._decomposer, "decompose_structured", lambda q, **kw: plan2
+        )
+        monkeypatch.setattr(
+            mh._ans,
+            "is_evidence_insufficient",
+            lambda query, passages, **kw: (True, 0.0, set()),
+        )
+        retr2 = FakeRetriever({
+            "rewritten q": RetrievalResult(query="rewritten q", passages=[_p("first")]),
+        })
+        lc2 = mh.LoopController(retr2, max_hops=2, filter_evidence=False)
+        monkeypatch.setattr(
+            lc2, "_plan_next",
+            lambda q, p: (seen.setdefault("planner_q", q) is not None, "", ""),
+        )
+        lc2.run("rewritten q", planning_question="original full question")
+        assert seen["planner_q"] == "original full question"
+
     def test_planner_valid_query_runs_with_fills_gap_trace(self, monkeypatch):
         lc, retr = self._planner_ctx(
             monkeypatch, "2026年诺贝尔物理学奖得主是谁？", "2026年诺贝尔物理学奖得主"

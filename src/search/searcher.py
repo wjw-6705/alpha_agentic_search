@@ -118,19 +118,36 @@ def _ddg(query: str, top_k: int, use_proxy: bool) -> list[dict]:
 
 
 def _http_post(url: str, *, json=None, headers=None, use_proxy=False, timeout=8):
-    """统一的 POST 调用，失败返回 None。"""
+    """统一的 POST 调用；瞬时连接/TLS/超时错误自动重试，失败返回 None。"""
     if requests is None:
         return None
-    try:
-        r = requests.post(
-            url, json=json, headers=headers,
-            timeout=timeout, proxies=_proxies(use_proxy),
-        )
-        r.raise_for_status()
-        return r.json()
-    except Exception as e:
-        _log(f"POST {url} 失败: {e}")
-        return None
+    attempts = 3
+    for attempt in range(attempts):
+        try:
+            r = requests.post(
+                url, json=json, headers=headers,
+                timeout=timeout, proxies=_proxies(use_proxy),
+            )
+            r.raise_for_status()
+            return r.json()
+        except requests.exceptions.HTTPError as e:
+            # 4xx/5xx 是服务端明确响应（如 IQS 403 额度/鉴权、Tavily 400），
+            # 重试无意义，直接交给 fallback provider。
+            _log(f"POST {url} 失败: {e}")
+            return None
+        except Exception as e:
+            transient = isinstance(e, (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                requests.exceptions.SSLError,
+                OSError,
+            ))
+            if transient and attempt < attempts - 1:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            _log(f"POST {url} 失败: {e}")
+            return None
+    return None
 
 
 def _tavily(query: str, top_k: int, use_proxy: bool) -> list[dict]:
