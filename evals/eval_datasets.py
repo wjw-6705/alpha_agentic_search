@@ -59,14 +59,16 @@ class Case:
         answer:   标准答案（短答案，用于判分）
     """
 
-    __slots__ = ("cid", "source", "level", "question", "answer")
+    __slots__ = ("cid", "source", "level", "question", "answer", "aliases")
 
-    def __init__(self, cid, source, level, question, answer):
+    def __init__(self, cid, source, level, question, answer, aliases=None):
         self.cid = cid
         self.source = source
         self.level = str(level)
         self.question = question
         self.answer = str(answer)
+        al = [str(x).strip() for x in (aliases or []) if str(x).strip()]
+        self.aliases = tuple(al) if al else ((self.answer,) if self.answer else ())
 
     def __repr__(self) -> str:
         return f"<{self.cid} L{self.level} {self.question[:40]}…>"
@@ -110,6 +112,83 @@ def load_bcz(limit: int = 0, topics: tuple[str, ...] = ()) -> list[Case]:
         out.append(Case(f"BCZ-{i:03d}", "bcz", topic,
                         str(row["Question"]).strip(), row["Answer"]))
     return out[:limit] if limit else out
+
+
+def _golden_all(v) -> tuple[str, ...]:
+    if v is None:
+        return ()
+    if isinstance(v, str):
+        return (v.strip(),) if v.strip() else ()
+    try:
+        return tuple(str(x).strip() for x in v if str(x).strip())
+    except Exception:
+        return (str(v).strip(),)
+
+
+def _golden_first(v) -> str:
+    """把 golden_answers（list/ndarray/str）统一成单个答案字符串。"""
+    items = _golden_all(v)
+    return items[0] if items else ""
+
+
+def _load_ms_multi_hop(
+    filename: str, prefix: str, source: str, level_fn
+) -> list[Case]:
+    """三个多跳 QA 集在 ModelScope 上的 validation parquet 结构一致：
+    id / question / golden_answers / metadata。"""
+    import pandas as pd
+    p = DATA_DIR / filename
+    if not p.exists():
+        raise FileNotFoundError(
+            f"缺 {p}；从 ModelScope cmriat 对应数据集下载 "
+            f"data/validation-00000-of-00001.parquet 到 evals/data/"
+        )
+    df = pd.read_parquet(p)
+    out: list[Case] = []
+    for i, row in df.iterrows():
+        q = str(row.get("question") or "").strip()
+        if not q:
+            continue
+        meta = row.get("metadata")
+        try:
+            meta = dict(meta) if meta is not None else {}
+        except Exception:
+            meta = {}
+        out.append(Case(
+            f"{prefix}-{i:04d}", source, str(level_fn(meta) or ""),
+            q, _golden_first(row.get("golden_answers")),
+            aliases=_golden_all(row.get("golden_answers")),
+        ))
+    return out
+
+
+def load_hotpotqa(limit: int = 0) -> list[Case]:
+    rows = _load_ms_multi_hop(
+        "hotpotqa_val.parquet", "HOTPOT", "hotpotqa",
+        lambda m: m.get("type") or m.get("level") or "",
+    )
+    return rows[:limit] if limit else rows
+
+
+def load_2wiki(limit: int = 0) -> list[Case]:
+    rows = _load_ms_multi_hop(
+        "2wiki_val.parquet", "2WIKI", "2wiki",
+        lambda m: m.get("type") or "",
+    )
+    return rows[:limit] if limit else rows
+
+
+def load_musique(limit: int = 0) -> list[Case]:
+    def _lvl(m: dict) -> str:
+        qd = m.get("question_decomposition")
+        try:
+            n = len(list(qd)) if qd is not None else 0
+        except Exception:
+            n = 0
+        return f"{n}hop" if n else ""
+
+    rows = _load_ms_multi_hop("musique_val.parquet", "MUSIQUE", "musique", _lvl)
+    return rows[:limit] if limit else rows
 
 
 # ════════════════════════════════════════════════════════════════════
